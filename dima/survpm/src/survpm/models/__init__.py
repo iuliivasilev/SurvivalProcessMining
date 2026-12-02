@@ -1,9 +1,12 @@
-"""Replaceable transition and history components."""
+"""Заменяемые части модели: время по рёбрам, модель переходов, признаки истории."""
 from .features import HistoryFeatures, DefaultHistoryFeatures, LatentModel
-from .transitions import (TransitionModel, TransitionPicker, MinTimePicker,
-                          ExponentialTransitionModel, register_transition_model,
+from .edges import (EdgeModel, ExponentialEdge, ParametricEdge, WeibullEdge, LognormalEdge, GammaEdge,
+                    LogLogisticEdge, edge_model, register_edge_model)
+from .transitions import (TransitionModel, PerEdge, ExponentialTransitionModel, register_transition_model,
                           create_transition_model)
 
 __all__ = ['HistoryFeatures', 'DefaultHistoryFeatures', 'LatentModel',
-           'TransitionModel', 'TransitionPicker', 'MinTimePicker',
-           'ExponentialTransitionModel', 'register_transition_model', 'create_transition_model']
+           'EdgeModel', 'ExponentialEdge', 'ParametricEdge', 'WeibullEdge', 'LognormalEdge', 'GammaEdge',
+           'LogLogisticEdge', 'edge_model', 'register_edge_model',
+           'TransitionModel', 'PerEdge', 'ExponentialTransitionModel', 'register_transition_model',
+           'create_transition_model']

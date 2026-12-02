@@ -1,6 +1,6 @@
 """Рисунки: один интерфейс :class:`Visualizer`, два бэкенда.
 
-* :class:`GraphvizVisualizer` — DFG журнала, сеть модели с rate/p, сеть Петри с ``CENS``,
+* :class:`GraphvizVisualizer` — DFG журнала, сеть модели с p и моделью ребра, сеть Петри с ``CENS``,
   граф цензуры (нужны пакет и программа graphviz; сеть Петри — ещё PM4Py);
 * :class:`MatplotlibVisualizer` — сеть по слоям от начального состояния и кривые переходов.
 
@@ -47,6 +47,13 @@ def state_graph(intervals, start, terminal, title=None, reason_labels=None):
 from typing import Protocol
 
 
+def _step(model, state, X=None):
+    """Закон шага из ``state`` при признаках ``X`` (словарь) или для «среднего» объекта."""
+    if X is None and hasattr(model, '_baseline'):
+        return model._baseline(state)
+    return model.predict(dict(X or {}, state=state, elapsed=0.))[0]
+
+
 class Visualizer(Protocol):
     def plot_network(self, network, **kwargs): ...
     def plot_edge_curves(self, model, edge, times=None, **kwargs): ...
@@ -81,42 +88,35 @@ class MatplotlibVisualizer:
         return ax
 
     def edge_curves(self, model, src, dst, times, X=None, ax=None):
-        """Plot P(next destination=dst, waiting time<=t) under minimum-time races."""
+        """P(выход по ребру src → dst, ожидание ≤ t) с учётом конкуренции рёбер (любой закон шага).
+
+        ``X`` — признаки объекта (словарь); без них — объект с признаками по умолчанию."""
         import numpy as np
-        from .models.transitions import ExponentialTransitionModel
-        if not isinstance(model.transitions, ExponentialTransitionModel):
-            raise NotImplementedError('Edge curves currently support exponential transitions only')
         times = np.asarray(times, dtype=float)
         if times.ndim != 1 or not np.isfinite(times).all() or (times < 0).any() or (np.diff(times) < 0).any():
             raise ValueError('times must be finite, nonnegative and increasing')
         if dst not in model.network.outgoing(src):
             raise ValueError('Edge is absent from the network')
-        rates = model.transition_parameters(src, X)
-        total = sum(rates.values())
-        values = rates.get(dst, 0.)/total*(-np.expm1(-total*times)) if total else np.zeros_like(times)
+        step = _step(model, src, X)
+        values = step.exit_cdf(times)[step.dst.index(dst)] if dst in step.dst else np.zeros_like(times)
         import matplotlib.pyplot as plt
         if ax is None:
             _, ax = plt.subplots()
         ax.plot(times, values, label=f'{src}→{dst}')
-        ax.set(xlabel='Days', ylabel='Joint transition CDF', ylim=(0, 1))
+        ax.set(xlabel='Дни', ylabel='P(выход по ребру, T ≤ t)', ylim=(0, 1))
         return ax
 
     def plot_network(self, network, **kwargs):
         return self.network(getattr(network, 'network', network), **kwargs)
 
     def plot_edge_curves(self, model, edge, times=None, **kwargs):
-        """Plot an edge tuple on a supplied grid or 101 points over five mean waits.
-
-        With no positive exit rate, the default grid spans zero to five days.
-        """
+        """Кривая ребра ``(src, dst)`` на заданной сетке или на 101 точке до пяти средних ожиданий."""
         src, dst = edge
         if times is None:
             import numpy as np
-            from .models.transitions import ExponentialTransitionModel
-            if not isinstance(model.transitions, ExponentialTransitionModel):
-                raise NotImplementedError('Edge curves currently support exponential transitions only')
-            total = sum(model.transition_parameters(src, kwargs.get('X')).values())
-            times = np.linspace(0., 5/total if total else 5., 101)
+            step = _step(model, src, kwargs.get('X'))
+            mean = sum(p * step.mean_time(j) for j, p in enumerate(step.p) if p > 0)
+            times = np.linspace(0., 5 * mean if np.isfinite(mean) and mean > 0 else 5., 101)
         return self.edge_curves(model, src, dst, times, **kwargs)
 
     def compare_km(self, model, log, edge):
@@ -184,7 +184,8 @@ class GraphvizVisualizer:
 
     def plot_network(self, model, log=None, **kwargs):
         """Сеть :class:`Network` или :class:`ProcessModel`. У модели на рёбрах ``p`` (вероятность
-        выхода) и ``rate`` (1/день), в узлах — среднее ожидание; с ``log`` — ещё число переходов."""
+        выхода) и подпись модели ребра (``describe``), в узлах — среднее ожидание; с ``log`` —
+        ещё число переходов."""
         network = getattr(model, "network", model)
         graph = self._graph()
         table = model.edges_table().set_index(["src", "dst"]) if hasattr(model, "edges_table") else None
@@ -195,14 +196,19 @@ class GraphvizVisualizer:
         for state in network.states:
             label = state
             if table is not None and state in table.index.get_level_values(0):
-                label += f"\n{table.loc[state].mean_days.iloc[0]:.2g} дн."
+                rows = table.loc[state]
+                rows = rows.loc[rows.p > 0]
+                if len(rows):
+                    label += f"\n{(rows.p * rows.mean_days).sum() / rows.p.sum():.2g} дн."
             graph.node(state, label=label, shape="doublecircle" if state in network.terminals else "circle",
                        style="filled", fillcolor="#cde2fb" if state in network.starts else "white")
         for src, dst in network.edges[["src", "dst"]].itertuples(index=False, name=None):
             parts = []
             if table is not None and (src, dst) in table.index:
                 row = table.loc[(src, dst)]
-                parts.append(f"p={row.p:.2f}, rate={row.rate:.3g}")
+                parts.append(f"p={row.p:.2f}")
+                if row.model:
+                    parts.append(row.model)
             if counts is not None:
                 parts.append(f"n={int(counts.get((src, dst), 0))}")
             graph.edge(src, dst, label="\n".join(parts))
@@ -211,8 +217,8 @@ class GraphvizVisualizer:
     def plot_petri(self, model, censoring=True, train=None):
         """Сеть Петри модели (сеть состояний с местом ``CENS``), через PM4Py."""
         from .adapters import draw_state_net
-        net, initial, final = model.to_pm4py(censoring=censoring, train=train) \
-            if hasattr(model, "legacy") else model.to_pm4py(censoring=censoring)
+        net, initial, final = model.to_pm4py(censoring=censoring) if train is None \
+            else model.to_pm4py(censoring=censoring, train=train)
         return draw_state_net(net, initial, final)
 
     def plot_censoring(self, log):

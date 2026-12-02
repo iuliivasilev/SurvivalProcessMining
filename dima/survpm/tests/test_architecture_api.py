@@ -23,11 +23,12 @@ def sample():
 def test_nll_censored_exposure_and_no_refit():
     network, log = sample()
     model = survpm.ProcessModel(network, survpm.ExponentialTransitionModel({('A', 'D'): .5}))
-    result = survpm.evaluate(model, log).set_index('metric').value
+    result = survpm.evaluate(model, log, 'nll').set_index('metric').value
     assert result['nll_per_interval'] == pytest.approx((2.5 + np.log(2))/2)
+    assert result['unseen_share'] == 0
     table = survpm.compare({'manual': model}, log, ['nll'])
     assert list(table.columns) == ['level', 'model', 'metric', 'value']
-    assert table.model.tolist() == ['manual', 'manual']
+    assert table.model.tolist() == ['manual'] * 3
     assert table.value.tolist() == pytest.approx(result.tolist())
     assert model.transitions.rates == {('A', 'D'): .5}
     assert not hasattr(model, 'train_log')
@@ -45,7 +46,7 @@ def test_evaluate_preserves_prepared_repeat_and_duration_rules(repeats, expected
     model = survpm.ProcessModel(network, survpm.ExponentialTransitionModel({('A', 'A'): 1., ('A', 'D'): 1.}))
     direct_nll = -model.transitions.log_likelihood(prepared.intervals())
     assert direct_nll == pytest.approx(expected_nll)
-    result = survpm.evaluate(model, prepared).set_index('metric').value
+    result = survpm.evaluate(model, prepared, 'nll').set_index('metric').value
     assert result['nll_per_trace'] == pytest.approx(direct_nll)
     assert result['nll_per_interval'] == pytest.approx(expected_nll/count)
     assert model.transitions.rates == {('A', 'A'): 1., ('A', 'D'): 1.}
@@ -64,8 +65,9 @@ def test_metric_registry_and_errors():
         survpm.register_metric('km_sup', lambda model, log: 0)
     with pytest.raises(ValueError, match='Unknown'):
         survpm.evaluate(model, log, ['absent_metric'])
+    pytest.importorskip('pm4py')
     with pytest.raises(ValueError, match='train'):
-        survpm.evaluate(model, log, ['level4'])  # уровни 1–4 требуют обученную модель или train=
+        survpm.evaluate(model, log, ['fitness_token'])  # сеть Петри: обученная модель или train=
 
 
 def test_network_comparison_mapping_and_empty():
@@ -83,7 +85,7 @@ def test_network_comparison_mapping_and_empty():
 def test_roundtrip_and_public_imports():
     from survpm.log import EventLog
     from survpm import (discover, DirectlyFollowsBackend, PetriBackend, Pm4pyBackend,
-                        DefaultHistoryFeatures, LatentModel, Metric,
+                        DefaultHistoryFeatures, LatentModel,
                         register_transition_model, create_transition_model)
     from survpm.models import LatentModel as ModelLatent
     assert ModelLatent is LatentModel
@@ -97,7 +99,7 @@ def test_roundtrip_and_public_imports():
     estimate = survpm.SimulationForecaster(model, n_paths=5, seed=7).survival(
         start, [1., 2.])
     assert estimate.survival.between(0, 1).all()
-    assert np.isfinite(survpm.evaluate(model, train).value).all()
+    assert np.isfinite(survpm.evaluate(model, train, 'nll').value).all()
 
 
 def test_public_import_does_not_load_optional_dependencies():
@@ -105,7 +107,7 @@ def test_public_import_does_not_load_optional_dependencies():
 import sys
 import survpm
 from survpm.viz import Visualizer, MatplotlibVisualizer
-assert not any(x in sys.modules for x in ('pm4py', 'graphviz', 'matplotlib.pyplot'))
+assert not any(x in sys.modules for x in ('pm4py', 'graphviz', 'matplotlib.pyplot', 'sklearn', 'sksurv', 'ebi'))
 '''], check=True)
 
 
@@ -138,8 +140,8 @@ def test_compare_accepts_model_iterable_with_stable_labels():
     network, log = sample()
     model = survpm.ProcessModel(network, survpm.ExponentialTransitionModel({('A', 'D'): .5}))
     table = survpm.compare(iter([model, model]), log, ['nll'])
-    assert table.model.tolist() == ['model_0', 'model_0', 'model_1', 'model_1']
-    assert table.value.tolist() == pytest.approx([(2.5 + np.log(2))/2]*4)
+    assert table.model.tolist() == ['model_0'] * 3 + ['model_1'] * 3
+    assert table.loc[table.metric == 'nll_per_interval'].value.tolist() == pytest.approx([(2.5 + np.log(2))/2]*2)
     assert survpm.compare([], log).columns.tolist() == ['level', 'model', 'metric', 'value']
 
 

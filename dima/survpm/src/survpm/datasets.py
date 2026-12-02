@@ -1,23 +1,20 @@
 """Наборы данных: синтетическая сеть A–D с известной истиной и журнал Sepsis.
 
-Синтетика перенесена из ``petri_net_time_estimation.ipynb``, раздел 1.
-
-Истинная модель: ``AD_TRANSITIONS`` — выбор выхода по ``p``, время из ``dist`` (в днях).
-Цензура: потеря наблюдения (экспонента со средним ``LOSS_MEAN_DAYS``) соревнуется по времени
-с выбранным переходом, плюс конец исследования через ``study_days`` после старта.
+Истинная модель A–D: ``AD_TRANSITIONS`` — выбор выхода по ``p``, время из ``dist`` (в днях),
+то есть :class:`~survpm.ChoiceThenTimeModel`. Цензура: случайная потеря наблюдения
+(экспонента со средним ``LOSS_MEAN_DAYS`` от старта объекта) и общий конец исследования.
 
 Пример::
 
-    raw, censoring = datasets.generate_ad(1000, seed=2026)
-    raw = datasets.load_sepsis("Med_Eremina/Sepsis Cases - Event Log_grouped.csv")
-    log = datasets.load_sepsis_log("Med_Eremina/Sepsis Cases - Event Log_grouped.csv")  # с признаками
+    log = datasets.generate_ad_log(1000, seed=2026)                                   # EventLog A–D
+    log = datasets.load_sepsis_log("Med_Eremina/Sepsis Cases - Event Log_grouped.csv")  # Sepsis с признаками
 """
 import numpy as np
 import pandas as pd
 
+from .censoring import RandomLoss, StudyEnd
+from .eventlog import EventLog
 from .features import read_log
-from ._truth import TruthGenerator
-from .log import read_csv
 
 AD_START = "A"
 AD_TERMINAL = "D"
@@ -33,66 +30,37 @@ AD_TRANSITIONS = [
 LOSS_MEAN_DAYS = 60
 
 
-def generate_ad(n_cases, seed, transitions=AD_TRANSITIONS, start=AD_START, terminal=AD_TERMINAL,
-                loss_mean_days=LOSS_MEAN_DAYS, study_start=pd.Timestamp("2025-01-01", tz="UTC"),
-                enroll_days=60, study_days=90):
-    """Журнал ``case_id, activity, timestamp`` и таблица цензуры ``censoring`` (индекс ``case_id``,
-    колонки ``end`` — момент цензуры, ``reason`` — ``lost`` или ``study_end``) для незавершённых трасс.
-    Объект входит в исследование равномерно в первые ``enroll_days`` дней, наблюдение кончается
-    через ``study_days`` дней после старта исследования. В журнал цензура не пишется::
+def ad_model(transitions=AD_TRANSITIONS):
+    """Истинная модель A–D: :class:`~survpm.ChoiceThenTimeModel` по ``transitions``."""
+    from .steps import ChoiceThenTimeModel
+    return ChoiceThenTimeModel(transitions)
 
-        raw, censoring = generate_ad(1000, seed=2026)
-        log, cases = survpm.prepare(raw, "A", "D", censoring["end"], censoring["reason"])
 
-    Генератор — внутренний :class:`survpm._truth.TruthGenerator`; :func:`generate_ad_log` даёт тот же журнал как ``EventLog``.
+def generate_ad_log(n_cases, seed, transitions=AD_TRANSITIONS, loss_mean_days=LOSS_MEAN_DAYS,
+                    study_start="2025-01-01", enroll_days=60, study_days=90, prefix="case_"):
+    """Синтетика A–D как :class:`~survpm.EventLog` после ``prepare`` (начало A, терминал D).
+
+    Объект входит в исследование в A равномерно в первые ``enroll_days`` дней, дальше идёт по
+    истинной модели (:func:`ad_model`, :class:`~survpm.ModelGenerator`); наблюдение обрывает
+    ``RandomLoss(loss_mean_days) + StudyEnd(date=study_start + study_days)``.
     """
-    generator = ad_generator(seed, transitions, start, terminal, loss_mean_days, study_start, enroll_days)
-    rows, censoring = [], {}
-    for path in generator._paths(n_cases):
-        case_id = path.case.case_id
-        entry = generator.entries[case_id]
-        path.case.horizon = None
-        rows.extend(dict(case_id=case_id, activity=state,
-                         timestamp=study_start + pd.to_timedelta(entry + t, unit="D").round("s"))
-                    for state, t in zip(path.states, path.times))
-        if not path.event:
-            censoring[case_id] = dict(end=study_start + pd.to_timedelta(entry + path.end, unit="D").round("s"),
-                                      reason="study_end" if path.reason == "horizon" else path.reason)
-    return pd.DataFrame(rows), pd.DataFrame.from_dict(censoring, orient="index", columns=["end", "reason"])
-
-
-class _StudyGenerator(TruthGenerator):
-    """Синтетика A–D: конец наблюдения — общий конец исследования (``study_days`` от старта)."""
-    def __init__(self, *args, study_days=90, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.study_days = study_days
-
-    def start_cases(self, n, rng):
-        for case in super().start_cases(n, rng):
-            case.horizon = self.study_days - self.entries[case.case_id]
-            yield case
-
-
-def ad_generator(seed, transitions=AD_TRANSITIONS, start=AD_START, terminal=AD_TERMINAL,
-                 loss_mean_days=LOSS_MEAN_DAYS, study_start=pd.Timestamp("2025-01-01", tz="UTC"),
-                 enroll_days=60, study_days=90):
-    """внутренний :class:`survpm._truth.TruthGenerator` синтетики A–D (общий поток случайных чисел, как прежде)."""
-    return _StudyGenerator(transitions, start, terminal, seed=seed, rng="shared", max_steps=10_000,
-                           loss_mean_days=loss_mean_days, origin=study_start, enroll_days=enroll_days,
-                           study_days=study_days)
-
-
-def generate_ad_log(n_cases, seed, **options):
-    """Синтетика A–D сразу как :class:`survpm.EventLog` (с ``observation``: ``end``, ``event``, ``reason``)."""
-    return ad_generator(seed, **options).generate(n_cases)
+    from .generation import ModelGenerator
+    start = EventLog.start(n_cases, AD_START, study_start, prefix=prefix)
+    ids = [f"{prefix}{i + 1:04d}" for i in range(n_cases)]
+    offsets = pd.to_timedelta(np.random.default_rng(seed).uniform(0, enroll_days, n_cases), unit="D")
+    entry = (pd.Series(start.events.timestamp.to_numpy()) + pd.Series(offsets)).dt.round("s").to_numpy()
+    start = EventLog(pd.DataFrame(dict(case_id=ids, activity=AD_START, timestamp=entry)),
+                     pd.DataFrame(index=pd.Index(ids, name="case_id")), start.measurements, None,
+                     pd.DataFrame(dict(case_id=ids, end=entry, event=0, reason="start")))
+    log = ModelGenerator(ad_model(transitions), seed=seed).generate(start, max_steps=10_000)
+    log.events["timestamp"] = log.events.timestamp.dt.round("s")
+    log.observation["end"] = log.observation.end.dt.round("s")
+    study_end = pd.Timestamp(study_start, tz="UTC") + pd.Timedelta(days=study_days)
+    log = log.censor(RandomLoss(loss_mean_days) + StudyEnd(date=study_end), seed=seed)
+    return log.prepare({"starts": [AD_START], "terminals": [AD_TERMINAL]})
 
 
 SEPSIS_START, SEPSIS_TERMINAL = "Registration", "Discharge"
-
-
-def load_sepsis(path, state_column="event_group"):
-    """Журнал Sepsis (``Med_Eremina/Sepsis Cases - Event Log_grouped.csv``); состояния — группы событий."""
-    return read_csv(path, "case_id", state_column, "time:timestamp")
 
 
 SEPSIS_MEASUREMENTS = ["Examination"]
@@ -104,7 +72,7 @@ def load_sepsis_log(path, state_column="event_group", measurement_activities=(),
 
     Признаки разбираются автоматически: Age, Diagnose и флаги SIRS/Diagnostic* — статические
     (записаны в Registration), CRP, Leucocytes, LacticAcid — замеры. По умолчанию трассы не
-    упрощаются: Examination остаётся состоянием (как в :func:`load_sepsis`), а значения
+    упрощаются: Examination остаётся состоянием, а значения
     анализов дополнительно попадают в ``measurements``.
     ``measurement_activities=SEPSIS_MEASUREMENTS`` делает Examination «прозрачной»: анализы
     только обновляют признаки и не считаются состоянием.

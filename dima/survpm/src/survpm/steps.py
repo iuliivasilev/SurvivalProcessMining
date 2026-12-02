@@ -8,7 +8,8 @@
 * :meth:`StepDistribution.sample_time`, :meth:`StepDistribution.mean_time` — время при выходе ``j``;
 * :meth:`StepDistribution.time_cdf` — P(T ≤ t | выход j) (нужен формульным прогнозам).
 
-Реализации: :class:`ExponentialStep` (конкурирующие экспоненты), :class:`ChoiceThenTimeStep`
+Реализации: :class:`ExponentialStep` (конкурирующие экспоненты), :class:`CompetingStep`
+(конкурирующие времена рёбер с любым законом), :class:`ChoiceThenTimeStep`
 (выход по ``p``, затем время из распределения выхода), :class:`SampledStep` (модель, которая
 умеет только разыгрывать ``next_transition``). Своя модель — свой подкласс.
 """
@@ -98,14 +99,14 @@ class ExponentialStep(StepDistribution):
     p_d = λ_d / Λ, время ~ Exp(Λ) при любом выходе, ``elapsed`` не влияет (нет памяти).
     :meth:`sample` разыгрывает все часы и берёт первый (как ``ExponentialTransitionModel``),
     поэтому при том же seed числа совпадают с прежним движком.
+    Подписи ``rates`` нужны :class:`~survpm.MarkovForecaster`.
     """
-    def __init__(self, rates, picker=None):
+    def __init__(self, rates):
         rates = {d: float(r) for d, r in rates.items()}
         self.dst = list(rates)
         self.rates = np.array(list(rates.values()), float)
         self.total = float(self.rates.sum())
         self.p = self.rates / self.total if self.total > 0 else np.zeros(len(self.rates))
-        self.picker = picker
 
     def sample(self, rng):
         positive = [(d, r) for d, r in zip(self.dst, self.rates) if r > 0]
@@ -113,8 +114,6 @@ class ExponentialStep(StepDistribution):
             return None, np.inf
         times = rng.exponential(1 / np.array([r for _, r in positive]))
         draws = dict(zip([d for d, _ in positive], times))
-        if self.picker is not None:
-            return self.picker.pick(draws, rng)
         dst = min(draws, key=draws.get)
         return dst, float(draws[dst])
 
@@ -127,6 +126,98 @@ class ExponentialStep(StepDistribution):
     def time_cdf(self, t):
         t = np.atleast_1d(np.asarray(t, float))
         return np.tile(1 - np.exp(-self.total * t), (len(self.dst), 1))
+
+
+class CompetingStep(StepDistribution):
+    """Конкурирующие времена рёбер с любым законом (модели :class:`~survpm.EdgeModel`).
+
+    Из каждого ребра d «тикают» свои часы с функцией выживания S_d(t | z); объект уходит по
+    ребру, чьи часы сработали первыми. При условии, что за ``elapsed`` выхода не было::
+
+        H_d(t) = −log S_d(elapsed + t) + log S_d(elapsed),   S(t) = exp(−Σ_d H_d(t))
+        P(выход j, T ≤ t) = ∫₀ᵗ h_j(u) S(u) du
+
+    Интеграл считается на сетке (0 и ``n_grid`` точек в геометрической прогрессии до момента,
+    когда S < 1e−9): падение S в каждой ячейке делится между рёбрами пропорционально приросту
+    H_d. ``p`` — вероятности выходов (сумма 1 − S(∞); меньше 1, если часть объектов не уходит
+    никогда). :meth:`sample` точен: разыгрывает время каждого ребра и берёт минимум.
+    Сетка строится при первом обращении к ``p``/``time_cdf``: розыгрышу она не нужна.
+    """
+    def __init__(self, dst, models, Z=None, elapsed=0., n_grid=2000):
+        self.dst, self.models = list(dst), list(models)
+        self.Z, self.elapsed, self.n_grid = Z, float(elapsed), int(n_grid)
+        self._grid = None
+
+    @property
+    def empty(self):
+        return len(self.dst) == 0
+
+    def _hazards(self, t):
+        """H_d(t) условно на ``elapsed``: массив ``(len(dst), len(t))``."""
+        t = np.asarray(t, float)
+        rows = []
+        for m in self.models:
+            S = m.survival(np.r_[self.elapsed, self.elapsed + t], self.Z)[0]
+            alive, S = S[0], S[1:]
+            cond = S / alive if alive > 0 else (t <= 0).astype(float)
+            rows.append(-np.log(np.clip(cond, 1e-300, 1.)))
+        return np.array(rows)
+
+    def _build(self):
+        if self._grid is not None:
+            return self._grid
+        T = 1.
+        while np.exp(-self._hazards([T]).sum()) > 1e-9 and T < 1e5:
+            T *= 2
+        grid = np.r_[0., np.geomspace(T * 1e-7, T, self.n_grid)]
+        H = self._hazards(grid)
+        S = np.exp(-H.sum(axis=0))
+        dH = np.diff(H, axis=1)
+        total = dH.sum(axis=0)
+        share = np.divide(dH, total, out=np.full_like(dH, 1 / len(self.dst)), where=total > 0)
+        drop = np.clip(S[:-1] - S[1:], 0, None)
+        cif = np.concatenate([np.zeros((len(self.dst), 1)), np.cumsum(share * drop, axis=1)], axis=1)
+        self._grid = (grid, cif, S)
+        return self._grid
+
+    @property
+    def p(self):
+        return self._build()[1][:, -1]
+
+    @property
+    def survival_at_end(self):
+        """P(не уйти никогда) — масса, оставшаяся за сеткой."""
+        return float(self._build()[2][-1])
+
+    def sample(self, rng):
+        times = np.array([m.sample(rng, self.Z, self.elapsed) for m in self.models], float)
+        if not len(times) or not np.isfinite(times).any():
+            return None, np.inf
+        j = int(np.argmin(times))
+        return self.dst[j], float(times[j])
+
+    def exit_cdf(self, t):
+        grid, cif, _ = self._build()
+        t = np.atleast_1d(np.asarray(t, float))
+        return np.array([np.interp(t, grid, row) for row in cif])
+
+    def time_cdf(self, t):
+        p = self.p
+        F = self.exit_cdf(t)
+        return np.divide(F, p[:, None], out=np.zeros_like(F), where=p[:, None] > 0)
+
+    def sample_time(self, j, rng):
+        grid, cif, _ = self._build()
+        if cif[j, -1] <= 0:
+            return np.inf
+        return float(np.interp(rng.random() * cif[j, -1], cif[j], grid))
+
+    def mean_time(self, j, upper=None):
+        grid, cif, _ = self._build()
+        if cif[j, -1] <= 0:
+            return np.inf
+        middle = (grid[1:] + grid[:-1]) / 2
+        return float((middle * np.diff(cif[j])).sum() / cif[j, -1])
 
 
 def _scipy(dist):

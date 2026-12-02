@@ -1,105 +1,107 @@
-"""Заменяемая единая модель независимых конкурирующих времён."""
+"""Модель переходов: по одной модели времени на каждое ребро сети (:class:`PerEdge`).
+
+Схема::
+
+    ProcessModel ── network (какие рёбра есть)
+                 └─ transitions = PerEdge(edge="weibull")      ← одна модель на все рёбра
+                        ├─ encoder: FeatureEncoder (общий для всех рёбер)
+                        └─ edges: {(src, dst): EdgeModel}     ← обученная модель каждого ребра
+
+``fit(intervals, network, X)`` обучает для каждого ребра s → d свою копию модели по всем заходам
+в s (событие — уход в d, остальное — цензура). ``predict(X)`` собирает из рёбер закон шага:
+
+* все рёбра экспоненциальные → :class:`~survpm.steps.ExponentialStep` (точно, нужен MarkovForecaster);
+* иначе → :class:`~survpm.steps.CompetingStep` (минимум времён рёбер, численно).
+
+Своя модель переходов целиком — любой объект с ``fit(intervals, network, X)``,
+``predict(X, network=None)`` и ``log_likelihood(intervals, X)`` (протокол :class:`TransitionModel`).
+"""
+from copy import deepcopy
 from typing import Protocol
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import minimize
 
 from ..encoding import FeatureEncoder
+from .edges import EdgeModel, ExponentialEdge, edge_model
 
 
 class TransitionModel(Protocol):
+    """Модель переходов: обучение по интервалам, закон шага, правдоподобие."""
     def fit(self, intervals, network, X=None): ...
-    def transition_parameters(self, state, X, history): ...
-    def next_transition(self, state, X, history, rng, elapsed=0): ...
+    def predict(self, X, network=None): ...
     def log_likelihood(self, intervals, X=None): ...
 
 
-class TransitionPicker(Protocol):
-    def pick(self, transition_times, rng): ...
+def _check_intervals(intervals, network, X):
+    durations = intervals.duration.to_numpy(float)
+    if len(intervals) == 0 or not np.isfinite(durations).all() or (durations <= 0).any():
+        raise ValueError('Нужны положительные конечные длительности')
+    edges = set(network.edges[['src', 'dst']].itertuples(index=False, name=None))
+    observed = intervals.loc[intervals.observed, ['src', 'dst']].itertuples(index=False, name=None)
+    if any(edge not in edges for edge in observed):
+        raise ValueError('Наблюдаемый переход отсутствует в сети')
+    if X is not None and not X.index.equals(intervals.index):
+        raise ValueError('Индекс X должен совпадать с индексом intervals')
 
 
-class MinTimePicker:
-    """Select the first minimum from already sampled competing times."""
-    def pick(self, transition_times, rng):
-        if not transition_times:
-            return None, np.inf
-        dst = min(transition_times, key=transition_times.get)
-        return dst, float(transition_times[dst])
+class PerEdge:
+    """Независимые конкурирующие времена: своя :class:`~survpm.EdgeModel` на каждое ребро.
 
-
-class ExponentialTransitionModel:
-    """Cause-specific log-rate regression; fit/update возвращают новую модель.
-
-    При отсутствии признаков lambda_sd = n_sd / sum(duration_s). Все конкурирующие
-    события дают время экспозиции каждому выходу. rates можно задать вручную.
-    ``clip`` и ``log_features`` передаются в :class:`~survpm.encoding.FeatureEncoder`:
-    обрезка z до диапазона обучения (по умолчанию) и ``log1p`` для скошенных признаков.
+    ``edge`` — модель по умолчанию для всех рёбер: имя (``"exponential"``, ``"weibull"``,
+    ``"lognormal"``, ``"gamma"``, ``"loglogistic"``, своё через :func:`~survpm.register_edge_model`),
+    класс или объект EdgeModel (копируется на каждое ребро). ``overrides`` — другие модели для
+    отдельных рёбер: ``{("A", "B"): "lognormal"}``. ``clip`` и ``log_features`` передаются в
+    :class:`~survpm.FeatureEncoder`. ``fit`` возвращает новую обученную модель; обученные рёбра —
+    словарь :attr:`edges`, подпись ребра — :meth:`describe`.
     """
-    def __init__(self, rates=None, l2=1., picker=None, clip=True, log_features=()):
-        if l2 < 0:
-            raise ValueError('l2 должен быть неотрицательным')
-        self.rates = dict(rates or {})
-        if any(not np.isfinite(v) or v < 0 for v in self.rates.values()):
-            raise ValueError('Интенсивности должны быть конечными и неотрицательными')
-        self.l2 = l2
+
+    def __init__(self, edge='exponential', overrides=None, clip=True, log_features=()):
+        self.edge = edge
+        self.overrides = dict(overrides or {})
         self.clip, self.log_features = clip, list(log_features)
         self.encoder = None
-        self.coefficients = {}
-        self.picker = picker if picker is not None else MinTimePicker()
+        self.network = None
+        self.edges = {}
+        self._cache = {}
 
+    # --- обучение -------------------------------------------------------------------------
     def _blank(self):
-        return ExponentialTransitionModel(l2=self.l2, picker=self.picker,
-                                          clip=getattr(self, 'clip', True),
-                                          log_features=getattr(self, 'log_features', ()))
+        return PerEdge(self.edge, self.overrides, self.clip, self.log_features)
+
+    def _template(self, src, dst):
+        spec = self.overrides.get((src, dst), self.edge)
+        model = edge_model(spec)
+        return deepcopy(model) if isinstance(spec, EdgeModel) else model
 
     def fit(self, intervals, network, X=None):
+        _check_intervals(intervals, network, X)
         result = self._blank()
         result.network = network
         result.training = intervals.copy()
         result.training_X = X.copy() if X is not None else None
-        durations = intervals.duration.to_numpy(float)
-        if len(intervals) == 0 or not np.isfinite(durations).all() or (durations <= 0).any():
-            raise ValueError('Нужны положительные конечные длительности')
-        for row in intervals.loc[intervals.observed].itertuples():
-            if row.dst not in network.outgoing(row.src):
-                raise ValueError('Наблюдаемый переход отсутствует в сети')
         if X is not None:
-            if not X.index.equals(intervals.index):
-                raise ValueError('Индекс X должен совпадать с индексом intervals')
             result.encoder = FeatureEncoder(clip=self.clip, log_features=self.log_features).fit(X)
-            design = result.encoder.transform(X)
+            Z = result.encoder.transform(X)
         else:
-            design = np.empty((len(intervals), 0))
-        diagnostics = []
-        for src, dst in network.edges.itertuples(index=False, name=None):
-            mask = intervals.src.to_numpy() == src
-            t, z = durations[mask], design[mask]
-            y = (intervals.loc[mask, 'observed'] & (intervals.loc[mask, 'dst'] == dst)).to_numpy(float)
-            rate = y.sum()/t.sum() if len(t) else 0.
-            coef = np.zeros(design.shape[1])
-            if len(coef) and rate > 0:
-                A = np.column_stack([np.ones(len(z)), z])
-                def objective(b):
-                    eta = A @ b
-                    exposure = t * np.exp(eta)
-                    value = (exposure-y*eta).sum() + self.l2*np.square(b[1:]).sum()
-                    grad = A.T @ (exposure-y)
-                    grad[1:] += 2*self.l2*b[1:]
-                    return value, grad
-                fit = minimize(objective, np.r_[np.log(rate), coef], jac=True, method='L-BFGS-B',
-                               bounds=[(-30., 30.)]*(len(coef)+1))
-                if not fit.success:
-                    raise ValueError(f'Не удалось оценить переход {src}→{dst}: {fit.message}')
-                rate, coef = float(np.exp(fit.x[0])), fit.x[1:]
-            result.rates[src, dst] = float(rate)
-            result.coefficients[src, dst] = coef
-            diagnostics.append(dict(src=src, dst=dst, success=True, status='ok' if rate else 'no_events',
-                                    n_completed=int(y.sum())))
-        result.diagnostics = pd.DataFrame(diagnostics)
+            Z = np.empty((len(intervals), 0))
+        durations = intervals.duration.to_numpy(float)
+        src, dst = intervals.src.to_numpy(), intervals.dst.to_numpy()
+        observed = intervals.observed.to_numpy(bool)
+        rows = []
+        for s, d in network.edges[['src', 'dst']].itertuples(index=False, name=None):
+            mask = src == s
+            events = observed[mask] & (dst[mask] == d)
+            model = result._template(s, d).fit(durations[mask], events.astype(float), Z[mask])
+            result.edges[s, d] = model
+            rows.append(dict(src=s, dst=d, model=model.describe(), n_completed=int(events.sum()),
+                             n_visits=int(mask.sum()), success=True,
+                             status='ok' if events.any() else 'no_events'))
+        result.diagnostics = pd.DataFrame(rows)
         return result
 
     def update(self, intervals, X=None):
+        """Дообучить на новых интервалах: ``fit`` на старых и новых вместе."""
         if not hasattr(self, 'training'):
             raise ValueError('Перед update вызовите fit')
         if (self.training_X is None) != (X is None):
@@ -113,76 +115,152 @@ class ExponentialTransitionModel:
         frame = pd.concat([self.training_X, X], ignore_index=True) if X is not None else None
         return self.fit(data, self.network, frame)
 
-    def transition_parameters(self, state, X=None, history=None):
-        """Scalar X gives destination rates; a DataFrame gives one dict per row."""
-        batch = isinstance(X, pd.DataFrame)
-        frame = X if batch else pd.DataFrame([{} if X is None else X])
-        if self.encoder is not None and not batch:
-            # Контекст объекта (строка X от StreamData): признака нет, если анализ ещё
-            # не делали на момент входа. Это пропуск, как при обучении: медиана + индикатор.
-            # Таблица-батч проверяется строго.
-            frame = frame.reindex(columns=self.encoder.columns_)
-        design = self.encoder.transform(frame) if self.encoder is not None else np.empty((len(frame), 0))
-        result = [{dst: rate*float(np.exp(np.clip(
-                       self.coefficients.get((src, dst), np.zeros(len(row))) @ row, -60, 60)))
-                   for (src, dst), rate in self.rates.items() if src == state}
-                  for row in design]
-        return result if batch else result[0]
+    # --- признаки ---------------------------------------------------------------------------
+    def encode(self, X):
+        """Закодированные признаки строк X (``n × k``). Признака нет в X — пропуск (медиана + индикатор)."""
+        if self.encoder is None:
+            return np.empty((len(X), 0))
+        return self.encoder.transform(X.reindex(columns=self.encoder.columns_))
+
+    def _out(self, state, network=None):
+        network = network if network is not None else self.network
+        dst = network.outgoing(state) if network is not None else \
+            [d for s, d in self.edges if s == state]
+        return [d for d in dst if (state, d) in self.edges]
+
+    # --- закон шага -----------------------------------------------------------------------------
+    def predict(self, X, network=None, **kw):
+        """Закон шага для каждой строки X (``state``, ``elapsed``, признаки): список шагов."""
+        from ..steps import CompetingStep, EmptyStep, ExponentialStep
+        from ..streamdata import frame
+        X = frame(X)
+        network = network if network is not None else self.network
+        terminals = set(network.terminals) if network is not None else set()
+        Z = self.encode(X)
+        steps = [None] * len(X)
+        if len(self._cache) > 50_000:
+            self._cache.clear()
+        for state, rows in X.groupby('state', sort=False).indices.items():
+            dst = [] if state in terminals else self._out(state, network)
+            if not dst:
+                for i in rows:
+                    steps[i] = EmptyStep()
+                continue
+            models = [self.edges[state, d] for d in dst]
+            if all(m.exponential for m in models):
+                rates = np.column_stack([m.rate(Z[rows]) for m in models])
+                for i, r in zip(rows, rates):
+                    steps[i] = ExponentialStep(dict(zip(dst, r)))
+                continue
+            for i in rows:
+                elapsed = float(X.elapsed.iloc[i])
+                key = (state, Z[i].tobytes(), elapsed)
+                if key not in self._cache:
+                    self._cache[key] = CompetingStep(dst, models, Z[i:i + 1], elapsed)
+                steps[i] = self._cache[key]
+        return steps
+
+    def baseline_step(self, state):
+        """Шаг из ``state`` для «среднего» объекта (все закодированные признаки = 0), elapsed = 0."""
+        k = len(self.encoder.names_) if self.encoder is not None else 0
+        from ..steps import CompetingStep, EmptyStep, ExponentialStep
+        dst = [] if self.network is not None and state in self.network.terminals else self._out(state)
+        if not dst:
+            return EmptyStep()
+        models = [self.edges[state, d] for d in dst]
+        Z = np.zeros((1, k))
+        if all(m.exponential for m in models):
+            return ExponentialStep({d: float(m.rate(Z)[0]) for d, m in zip(dst, models)})
+        return CompetingStep(dst, models, Z, 0.)
 
     def next_transition(self, state, X, history, rng, elapsed=0):
-        """Sample remaining time conditional on survival through elapsed days.
-
-        Exponential causes are memoryless, so elapsed does not shift the draw.
-        """
+        """Розыгрыш ``(dst, dt)`` из ``state`` при признаках ``X`` (словарь) и прошедших ``elapsed`` днях."""
         if not np.isfinite(elapsed) or elapsed < 0:
             raise ValueError('elapsed должен быть конечным и неотрицательным')
-        rates = self.transition_parameters(state, X, history)
-        positive = [(dst, rate) for dst, rate in rates.items() if rate > 0]
-        if not positive:
-            return None, np.inf
-        times = rng.exponential(1 / np.array([rate for _, rate in positive]))
-        return self.picker.pick(dict(zip([dst for dst, _ in positive], times)), rng)
+        row = dict(X or {}, state=state, elapsed=float(elapsed))
+        return self.predict(pd.DataFrame([row]))[0].sample(rng)
 
+    # --- правдоподобие ----------------------------------------------------------------------------
     def log_likelihood(self, intervals, X=None):
+        """log L интервалов с цензурой: Σ по рёбрам вкладов моделей рёбер."""
         if self.encoder is not None and (X is None or not X.index.equals(intervals.index)):
             raise ValueError('Передайте X с индексом интервалов')
+        sources = {s for s, _ in self.edges}
+        unknown = set(intervals.src) - sources
+        if unknown:
+            raise ValueError(f'Неизвестное исходное состояние: {sorted(unknown, key=str)[0]}')
+        observed = intervals.observed.to_numpy(bool)
+        src, dst = intervals.src.to_numpy(), intervals.dst.to_numpy()
+        if any((s, d) not in self.edges for s, d in zip(src[observed], dst[observed])):
+            return -np.inf
+        Z = self.encode(X) if X is not None else np.empty((len(intervals), 0))
+        durations = intervals.duration.to_numpy(float)
         value = 0.
-        for i, row in enumerate(intervals.itertuples()):
-            rates = self.transition_parameters(row.src, X.iloc[i].to_dict() if X is not None else {})
-            if not rates:
-                raise ValueError(f'Неизвестное исходное состояние: {row.src}')
-            value -= sum(rates.values())*row.duration
-            if row.observed:
-                rate = rates.get(row.dst, 0.)
-                if rate <= 0:
-                    return -np.inf
-                value += np.log(rate)
+        for (s, d), model in self.edges.items():
+            mask = src == s
+            if mask.any():
+                value += model.log_likelihood(durations[mask], observed[mask] & (dst[mask] == d), Z[mask])
+            if value == -np.inf:
+                return -np.inf
         return float(value)
 
-    def condition(self, X):
-        result = self._blank()
-        if hasattr(self, 'diagnostics'):
-            result.diagnostics = self.diagnostics.copy()
-        for src in {src for src, _ in self.rates}:
-            result.rates.update({(src, dst): rate for dst, rate in self.transition_parameters(src, X).items()})
-        return result
+    # --- описание -------------------------------------------------------------------------------
+    def describe(self, src, dst):
+        """Подпись ребра: ``edges[(src, dst)].describe()``."""
+        return self.edges[src, dst].describe()
 
-    def winner_edges(self):
-        """Наблюдаемое ядро для существующего grid и адаптеров (не времена причин)."""
-        edges = []
-        for src in sorted({src for src, _ in self.rates}):
-            rates = {dst: rate for (source, dst), rate in self.rates.items() if source == src}
-            total = sum(rates.values())
-            counts = (self.diagnostics.set_index(['src','dst']).n_completed.to_dict()
-                      if hasattr(self, 'diagnostics') else {})
-            for dst, rate in rates.items():
-                if rate:
-                    edges.append(dict(src=src, dst=dst, name=f'{src}→{dst}', p=rate/total,
-                                      dist=('exponential', {'mean': 1/total}), n_completed=counts.get((src,dst), 0)))
-        return edges
+    @property
+    def exponential(self):
+        """Все рёбра экспоненциальные (закон шага — :class:`~survpm.steps.ExponentialStep`)."""
+        return bool(self.edges) and all(m.exponential for m in self.edges.values())
+
+    @property
+    def rates(self):
+        """Базовые интенсивности экспоненциальных рёбер ``{(src, dst): λ}`` (при z = 0)."""
+        return {e: m.base for e, m in self.edges.items() if m.exponential}
+
+    @property
+    def coefficients(self):
+        """Коэффициенты признаков ``{(src, dst): β}`` у рёбер, где они есть."""
+        return {e: m.coef for e, m in self.edges.items() if hasattr(m, 'coef')}
+
+    def transition_parameters(self, state, X=None, history=None):
+        """Интенсивности выходов из ``state`` (только экспоненциальные рёбра): словарь;
+        для таблицы X — список словарей по строкам."""
+        batch = isinstance(X, pd.DataFrame)
+        frame = X if batch else pd.DataFrame([{} if X is None else X])
+        # Таблица проверяется строго (все признаки обучения); строка-словарь — как контекст объекта:
+        # признака нет — пропуск (медиана + индикатор).
+        Z = self.encoder.transform(frame) if batch and self.encoder is not None else self.encode(frame)
+        dst = self._out(state)
+        if any(not self.edges[state, d].exponential for d in dst):
+            raise NotImplementedError('Интенсивности есть только у экспоненциальных рёбер; используйте predict')
+        rates = np.column_stack([self.edges[state, d].rate(Z) for d in dst]) if dst else np.zeros((len(frame), 0))
+        result = [dict(zip(dst, map(float, r))) for r in rates]
+        return result if batch else result[0]
 
 
-_TRANSITION_MODELS = {'exponential': ExponentialTransitionModel}
+class ExponentialTransitionModel(PerEdge):
+    """Экспоненциальные рёбра: λ_sd(z) = λ₀·exp(β·z) (log-rate регрессия, штраф ``l2``).
+
+    Без признаков λ_sd = (число переходов s → d) / (суммарное время в s). ``rates`` —
+    готовые интенсивности ``{(src, dst): λ}`` для модели без обучения (заданная истина).
+    """
+    def __init__(self, rates=None, l2=1., clip=True, log_features=()):
+        if l2 < 0:
+            raise ValueError('l2 должен быть неотрицательным')
+        rates = dict(rates or {})
+        if any(not np.isfinite(v) or v < 0 for v in rates.values()):
+            raise ValueError('Интенсивности должны быть конечными и неотрицательными')
+        super().__init__(ExponentialEdge(l2=l2), clip=clip, log_features=log_features)
+        self.l2 = l2
+        self.edges = {edge: ExponentialEdge(l2=l2, rate=rate) for edge, rate in rates.items()}
+
+    def _blank(self):
+        return ExponentialTransitionModel(l2=self.l2, clip=self.clip, log_features=self.log_features)
+
+
+_TRANSITION_MODELS = {'exponential': ExponentialTransitionModel, 'per_edge': PerEdge}
 
 
 def register_transition_model(name, factory):

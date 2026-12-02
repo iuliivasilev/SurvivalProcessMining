@@ -67,12 +67,11 @@ def test_coerce():
 
 def test_fit_uses_last_seen_for_censoring(wide):
     log = features.from_frame(wide, "case", "act", "time", dynamic=["CRP"], measurement_activities=["Lab"])
-    model = survpm.CensoredStateNet("A", "D").fit(log)
-    censored = model.intervals_.loc[~model.intervals_.observed]
+    model = survpm.ProcessModel(survpm.Network.from_edges([("A", "B"), ("B", "D")], ["A"], ["D"])).fit(log)
+    censored = model.training_intervals.loc[~model.training_intervals.observed]
     assert censored.case_id.tolist() == ["2"] and censored.duration.tolist() == pytest.approx([1 / 1440])
     late = wide.copy()
     late.loc[len(late)] = ["2", "Lab", "", "", "7", "x", ts(4)]  # анализ через 2 дня после входа в B
-    model = survpm.CensoredStateNet("A", "D").fit(
-        features.from_frame(late, "case", "act", "time", dynamic=["CRP"], measurement_activities=["Lab"]))
-    censored = model.intervals_.loc[~model.intervals_.observed]
+    model = model.fit(features.from_frame(late, "case", "act", "time", dynamic=["CRP"], measurement_activities=["Lab"]))
+    censored = model.training_intervals.loc[~model.training_intervals.observed]
     assert censored.duration.tolist() == pytest.approx([2])

@@ -11,21 +11,6 @@ REPEATS = ("simultaneous", "collapse", "keep")
 DAY = pd.Timedelta(1, unit="D")
 
 
-def read_csv(path, case_id, activity, timestamp, sep=","):
-    """CSV → журнал ``case_id, activity, timestamp``.
-
-    Читает всё как строки и без подстановки пропусков: иначе pandas превращает,
-    например, номер трассы ``NA`` в NaN, и трасса теряется.
-    """
-    raw = pd.read_csv(path, sep=sep, encoding="utf-8-sig", dtype=str, keep_default_na=False)
-    missing = {case_id, activity, timestamp} - set(raw.columns)
-    if missing:
-        raise KeyError(f"Нет колонок {sorted(missing)}; в файле есть: {list(raw.columns)}")
-    raw = raw[[case_id, activity, timestamp]].set_axis(COLUMNS, axis=1)
-    raw["timestamp"] = pd.to_datetime(raw["timestamp"], utc=True)
-    return raw
-
-
 def prepare(raw, start, terminal, observation_end=None, reason="lost", repeats="simultaneous"):
     """Журнал входов в состояния и таблица трасс.
 

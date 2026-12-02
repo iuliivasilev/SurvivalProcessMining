@@ -2,20 +2,28 @@
 
 Процессы с правой цензурой по журналам событий: сеть состояний, время переходов,
 генерация, прогноз и метрики качества. Ядро — numpy, pandas, scipy; PM4Py и graphviz
-подключаются только для сети Петри, рисунков и метрик уровней 1–3.
+подключаются только для сети Петри, рисунков и метрик.
 
-Модель v2: из каждого состояния независимо разыгрываются экспоненциальные времена по
-исходящим рёбрам, побеждает минимум. `rate` — интенсивность ребра (1/день),
-`p = rate / sum(rate)` — вероятность выхода по ребру, `1 / sum(rate)` — среднее ожидание.
-Незавершённое ожидание (цензура) даёт экспозицию всем выходам состояния.
+Модель: из каждого состояния по каждому исходящему ребру «тикают» свои часы — время ребра со
+своей моделью (`EdgeModel`: экспонента, Вейбулл, логнормальное, гамма, лог-логистическое или своя);
+объект уходит по ребру, чьи часы сработали первыми. Незавершённое ожидание (цензура) и уход по
+другому ребру — цензурированные наблюдения для каждого ребра. У экспоненты `rate` — интенсивность
+(1/день), `p = rate / sum(rate)`, среднее ожидание `1 / sum(rate)`.
+
+```
+ProcessModel ── network: какие рёбра есть (DFG по журналу или заданная)
+             └─ transitions = PerEdge(edge="weibull")      ← одна модель на все рёбра
+                    ├─ encoder: FeatureEncoder (общий для всех рёбер)
+                    └─ edges: {(src, dst): EdgeModel}      ← обученная модель каждого ребра
+```
 
 ## Установка
 
 ```bash
 pip install -e .                 # ядро
 pip install -e ".[pm4py]"        # + сеть Петри и рисунки (graphviz; на macOS ещё brew install graphviz)
-pip install -e ".[metrics]"      # + метрики уровней 1–3 и кросс-валидация
-pip install --ignore-requires-python log-distance-measures jellyfish pulp   # метрики уровня 3
+pip install -e ".[metrics]"      # + метрики сети, журналов, IBS и кросс-валидация
+pip install --ignore-requires-python log-distance-measures jellyfish pulp   # метрики журналов (CFLD, n-gram, EMD времени)
 pip install matplotlib           # рисунки matplotlib
 ```
 
@@ -28,8 +36,9 @@ rules = {"starts": ["Registration"], "terminals": ["Discharge"]}
 log = survpm.datasets.load_sepsis_log("Sepsis Cases - Event Log_grouped.csv").prepare(rules)
 train, test = log.split(seed=1)                       # целые объекты, равная доля цензуры
 
-model = survpm.ProcessModel().fit(train)              # сеть = DFG по train, интенсивности с цензурой
-model.edges_table()                                   # rate, p, mean_days по рёбрам
+model = survpm.ProcessModel().fit(train)              # сеть = DFG по train, экспонента на рёбрах, с цензурой
+model.edges_table()                                   # model (подпись), rate, p, mean_days по рёбрам
+weibull = survpm.ProcessModel(transitions="weibull").fit(train)    # Вейбулл на каждом ребре
 
 start = survpm.EventLog.start(1000, "Registration", "2025-01-01")    # 1000 новых объектов
 synthetic = survpm.ModelGenerator(model, seed=1).generate(start, horizon=60)
@@ -42,8 +51,11 @@ now = test.cut(t).select([case])                     # журнал на мом�
 survpm.MarkovForecaster(model).survival(now, [1, 7, 30])                       # точно, X фиксированы
 survpm.SimulationForecaster(model, n_paths=1000, seed=1).survival(now, [1, 7, 30])   # Монте-Карло
 
-survpm.evaluate(model, test, "all")                   # все метрики: level, model, metric, value
-model.plot()                                          # сеть с p и rate (graphviz)
+model.default_forecaster().survival(now, [1, 7, 30])                # Markov для экспоненты, иначе Grid
+survpm.MarkovForecaster(model, selector=survpm.SampleSelector(forbid=["Admission"])).survival(now, [7])
+
+model.metrics(test)                                   # все метрики: level (survival/net/log), model, metric, value
+model.plot()                                          # сеть: p и модель каждого ребра (graphviz)
 model.plot("petri")                                   # сеть Петри с местом CENS (PM4Py)
 model.save("sepsis.pkl"); survpm.ProcessModel.load("sepsis.pkl")
 ```
@@ -69,7 +81,7 @@ model.save("sepsis.pkl"); survpm.ProcessModel.load("sepsis.pkl")
 
 Правила, заданные в `prepare`, сохраняются в `log.rules`. Начальные и терминальные состояния
 дальше **не нужно повторять**: их берут `discover`, `DirectlyFollowsBackend`, `Pm4pyBackend`,
-`Network.discover`, `ProcessModel()` без сети, `CensoredStateNet()` и `CrossValidator()`.
+`Network.discover`, `ProcessModel()` без сети и `CrossValidator()`.
 Явно заданные аргументы важнее правил; `survpm.process_bounds(log)` возвращает `(starts, terminals)`.
 
 `repeats`: `"simultaneous"` (по умолчанию) склеивает одинаковые состояния в один момент,
@@ -96,6 +108,40 @@ labs = ["CRP", "Leucocytes", "LacticAcid"]
 featured = survpm.ProcessModel(network, survpm.ExponentialTransitionModel(log_features=labs)).fit(
     train, features=["Age", *labs, "history_visits", "history_elapsed_days"])
 ```
+
+### Модель времени на рёбрах: `EdgeModel` и `PerEdge`
+
+```python
+survpm.ProcessModel(network, "weibull")                             # имя: exponential, weibull, lognormal, gamma, loglogistic
+survpm.ProcessModel(network, survpm.PerEdge("weibull", overrides={("Admission", "Discharge"): "lognormal"}))
+model.transitions.edges[("A", "B")]                                 # обученная модель ребра
+model.transitions.describe("A", "B")                               # её подпись (на графе и в edges_table)
+```
+
+Модель ребра s → d отвечает на один вопрос: через сколько объект ушёл бы из s в d, если бы других
+выходов не было. Обучается по всем заходам в s: событие — уход в d, остальное (другой выход, цензура) —
+цензура. Своя модель — три метода:
+
+```python
+class MyEdge(survpm.EdgeModel):
+    def fit(self, durations, events, Z=None, **kw):   # дни в s; 1 — ушёл по ребру; Z — закодированные признаки
+        self.rate = events.sum() / durations.sum()
+        return self
+
+    def survival(self, t, Z=None, **kw):               # S(t | z): массив (строки Z) × len(t)
+        return np.exp(-self.rate * np.outer(np.ones(1 if Z is None else len(Z)), t))
+
+    def describe(self):                                # подпись ребра
+        return f"λ={self.rate:.3g}/дн"
+
+survpm.register_edge_model("my", MyEdge)               # теперь ProcessModel(network, "my")
+```
+
+`log_likelihood`, `sample` и `survival_at` по умолчанию считаются численно из `survival`; если есть
+формула — переопределите. Признаки кодирует общий `FeatureEncoder`; ребру приходит готовый массив `Z`
+(у экспоненты и параметрических моделей — масштаб `exp(β·z)`). Закон шага из рёбер (`model.predict`):
+все рёбра экспоненциальные — `ExponentialStep` (точно, доступен `MarkovForecaster`); иначе —
+`CompetingStep` (минимум времён рёбер на сетке; прогноз — `GridForecaster` или `SimulationForecaster`).
 
 `fit` возвращает новый объект. С признаками оценивается регрессия логарифма интенсивности
 по X на входе в состояние (L2 = `l2`). `FeatureEncoder`: медиана + индикатор пропуска, one-hot,
@@ -136,14 +182,17 @@ f.survival(now, [1, 7, 30]); f.terminal_probs(now, [30]); f.hazard(now, [1, 7]);
   `history_visits`, `history_elapsed_days`. Своя динамика признаков — свой `at`; признаки, которые
   меняются при генерации, пишутся в журнал замерами.
 * **`model.predict(X)`** — список `StepDistribution` по строкам X: `dst`, `p`, `sample(rng)`,
-  `sample_time(j, rng)`, `mean_time(j)`, `time_cdf(t)`. Реализации: `ExponentialStep`
-  (`ExponentialTransitionModel`), `ChoiceThenTimeStep` (`ChoiceThenTimeModel(edges)` — заданная истина,
+  `sample_time(j, rng)`, `mean_time(j)`, `time_cdf(t)`, `exit_cdf(t)`. Реализации: `ExponentialStep`
+  (все рёбра экспоненциальные), `CompetingStep` (рёбра с любым законом), `ChoiceThenTimeStep` (`ChoiceThenTimeModel(edges)` — заданная истина,
   выход по `p`, время из `dist`), `SampledStep` (модель только с `next_transition`).
 * **`Selector`** — правило выбора, один метод `weights(X, steps) -> case_id, dst, weight`; `select`
   (розыгрыш по весам, время из закона) — в базе. Готовые: `SampleSelector` (по закону, по умолчанию),
   `MostLikelySelector`, `BestSelector(target)`, `WorstSelector(target)` (по вероятности дойти до
-  `target`, дальше — по закону). Selector принимают и генератор, и прогноз.
-* **`Censoring`** — `StudyEnd(days)`, `RandomLoss(mean_days)`, сумма правил `a + b`; свой — метод `times(log, rng)`.
+  `target`, дальше — по закону). Selector принимают и генератор, и прогноз. Запреты есть у любого
+  правила: `SampleSelector(forbid=["Admission", ("Examination", "Treatment")])` — состояние или ребро
+  получает вес 0, остальные выходы нормируются.
+* **`Censoring`** — `StudyEnd(days=...)` или `StudyEnd(date=...)` (общий конец исследования),
+  `RandomLoss(mean_days)`, сумма правил `a + b`; свой — метод `times(log, rng)`.
 
 ### Свой генератор: `LogGenerator`
 
@@ -195,38 +244,54 @@ AlwaysExp(terminals=["D"]).survival(test.cut(t), [1, 7, 30])
 `Forecaster(model).survival(log, as_of, times)` → `SimulationForecaster(model).survival(log.cut(as_of), times)`
 (или `MarkovForecaster`), `updater` → своя реализация `StreamData.at`.
 
+Удалены 02.12 (лежат в `dima/archive/survpm_2026-12-02_before_edgemodels`): `CensoredStateNet` и его
+модули (`model`, `legacy`, `curves`, `estimation`, `distributions`, `covariates`, `engine`, `_truth`),
+`picker`/`MinTimePicker`, `ProcessModel.legacy()`, метрики уровней `level1`…`level4`, `long_format`,
+`datasets.generate_ad`/`ad_generator`/`load_sepsis`, `read_csv`. Замена: `CensoredStateNet(...).fit(raw)` →
+`ProcessModel().fit(log.prepare(rules))` (другие семейства — `ProcessModel(transitions="weibull")`);
+`net.survival(t, method="grid")`, `state_curves`, `residual_survival` → `GridForecaster(model)` от строки
+`X = {state, elapsed}`; `net.repeat_table()` → `model.repeat_table()`; `evaluate(..., "level3")` → группы
+`survival`/`net`/`log`; `generate_ad(...)` → `datasets.generate_ad_log(n, seed)` (истина —
+`datasets.ad_model()`, числа синтетики A–D изменились).
+
 ## Метрики
 
-Одна точка входа и один формат — таблица `level, model, metric, value`:
+Три группы, у каждой свой класс с `compute(model, test) → {имя: значение}`; одна точка входа
+`evaluate` (или `model.metrics(test)`) и один формат — длинная таблица `level, model, metric, value`:
 
 ```python
-survpm.evaluate(model, test, "nll")                  # NLL с цензурой (v2)
-survpm.evaluate(model, test, ["level1", "km_sup"])   # уровни и отдельные метрики
-survpm.evaluate(model, test, "all")                  # nll + уровни 1–4
-survpm.evaluate(truth, test, "all", train=train)     # для модели, которая не обучалась fit
-survpm.compare({"base": model, "naive": naive}, test, "all")
-survpm.available_metrics()                           # список имён по уровням
-survpm.register_metric("median_days", func)         # своя метрика (model, log) → число или таблица
+model.metrics(test)                                   # все группы
+model.metrics(test, "survival")                       # одна группа
+survpm.evaluate(model, test, ["nll", "km_sup"])       # отдельные метрики ("nll" — три метрики NLL)
+survpm.evaluate(model, test, "log", synthetic=train)  # своя «синтетика»: здесь train как базовая линия
+survpm.compare({"exp": model, "weibull": weibull}, test, "survival")
+survpm.metrics.wide(table)                            # строки level, metric; колонки — модели
+survpm.SurvivalMetrics(["km_sup"]).compute(model, test)   # класс напрямую
+survpm.available_metrics()                            # список имён по группам
+survpm.register_metric("median_days", func)           # своя метрика (model, test) → число, dict или таблица
 ```
 
-| Уровень | Метрики | Зависимости |
-|---|---|---|
-| `nll` | `nll_per_interval`, `nll_per_trace` (неизвестный переход → inf) | ядро |
-| `level1` | fitness, precision (token replay), generalization, simplicity | PM4Py |
-| `level2` | entropic relevance, uEMSC, EMD путей | Ebi, POT |
-| `level3` | temporal profile, CFLD, n-gram, cycle-time / event EMD, KS по рёбрам, km_sup, km_l1, log-rank, IBS | PM4Py, lifelines, scikit-survival, log-distance-measures |
-| `level4` | `unseen_share`, NLL без трасс с неизвестными переходами | ядро |
+| Группа | Класс | Метрики | Зависимости |
+|---|---|---|---|
+| `survival` | `SurvivalMetrics` | `unseen_share`, `nll_per_interval`, `nll_per_trace`; `km_sup`, `km_l1_days` (|S̄ модели − KM теста|); `logrank_statistic`, `logrank_p` (O против E = Σ H_i(T_i)); `ibs` | ядро; IBS — scikit-survival |
+| `net` | `NetMetrics` | `fitness_token`, `precision_token`, `generalization`, `simplicity`; `entropic_relevance`, `uemsc` | PM4Py; Ebi |
+| `log` | `LogMetrics` | `emd` (языки трасс), `cfld`, `ngram_3`, `cycle_time_emd`, `absolute_event_emd`, `edge_ks`, `temporal_deviation_share` | POT, jellyfish; log-distance-measures; PM4Py |
 
-Уровни 1–4 считаются через `model.legacy()` — эквивалентный `CensoredStateNet` с теми же
-интенсивностями (без переобучения). Для модели с признаками пока доступна только `nll`.
+* **survival**: прогноз «от старта» каждой тестовой трассы (`forecaster=`, по умолчанию
+  `model.default_forecaster()`), сравнение с её исходом и цензурой. NLL: трассы с неизвестным
+  переходом исключаются, их доля — `unseen_share`.
+* **net**: сеть состояний модели (`model.to_pm4py()`) или готовая тройка `(net, im, fm)`;
+  цензурированная трасса — префикс. ER и uEMSC — по автомату модели (`model.to_sdfa`).
+* **log**: синтетика «как test» (`metrics.simulate_like`): те же объекты стартуют в те же моменты,
+  генерируются моделью, у цензурированных в test наблюдение обрывается в тот же момент.
 
-Кросс-валидация (naive против censor-aware, сеть против Inductive Miner):
+Кросс-валидация (по умолчанию naive против censor-aware; для метрик сети ещё Inductive Miner):
 
 ```python
-from survpm.metrics.crossval import CrossValidator, summarize
-cv = CrossValidator(k=5).add_metrics("all").run(log)     # start/terminal — из log.rules
-survpm.long_format(cv)                                    # та же длинная таблица + fold
-summarize(cv["level4"])                                   # среднее и std по фолдам
+from survpm.metrics import CrossValidator, summarize
+cv = CrossValidator(k=5).add_metrics("all").run(log)     # fold, level, model, metric, value
+summarize(cv)                                            # среднее и std по фолдам
+CrossValidator(models={"exp": survpm.ProcessModel(), "weibull": survpm.ProcessModel(transitions="weibull")})
 ```
 
 ## Рисунки
@@ -234,7 +299,7 @@ summarize(cv["level4"])                                   # среднее и st
 ```python
 viz = survpm.GraphvizVisualizer()
 viz.plot_dfg(train)            # DFG: число переходов и посещений
-viz.plot_network(model)        # сеть с p, rate и средним ожиданием (= model.plot())
+viz.plot_network(model)        # сеть: p и модель каждого ребра, в узлах — среднее ожидание (= model.plot())
 viz.plot_petri(model)          # сеть Петри с местом CENS (= model.plot("petri"))
 viz.plot_censoring(train)      # наблюдаемые доли выходов и цензуры
 network.plot()                 # matplotlib, состояния по слоям от начального
@@ -246,7 +311,8 @@ survpm.MatplotlibVisualizer().plot_edge_curves(model, ("A", "B"))   # P(выхо
 | Что меняется | Реализуйте | Пример |
 |---|---|---|
 | Структура процесса | `PetriBackend.discover(log) → Network` | `DirectlyFollowsBackend`, `Pm4pyBackend` |
-| Время и направление переходов | `TransitionModel` (`fit`, `transition_parameters`, `next_transition`, `log_likelihood`) | `ExponentialTransitionModel`; `register_transition_model(name, factory)` |
+| Время перехода по ребру | подкласс `EdgeModel` (`fit`, `survival`, `describe`) | `ExponentialEdge`, `WeibullEdge`, …; `register_edge_model(name, cls)` |
+| Модель переходов целиком | `TransitionModel` (`fit`, `predict`, `log_likelihood`) | `PerEdge`, `ExponentialTransitionModel`; `register_transition_model(name, factory)` |
 | Признаки из истории | `HistoryFeatures` (`fit`, `transform`, `at_entry`) | `DefaultHistoryFeatures` |
 | Признаки к моменту «сейчас» | подкласс `StreamData` (`at`) | `DefaultStreamData` |
 | Закон шага | `predict(X) → [StepDistribution]` у модели переходов | `ExponentialStep`, `ChoiceThenTimeModel` |
@@ -254,7 +320,8 @@ survpm.MatplotlibVisualizer().plot_edge_curves(model, ("A", "B"))   # P(выхо
 | Генерация журнала | подкласс `LogGenerator` (`step`) | `ModelGenerator` |
 | Цензура | подкласс `Censoring` (`times`) | `StudyEnd`, `RandomLoss` |
 | Прогноз | подкласс `Forecaster` (`cumulative_incidence`) | `MarkovForecaster`, `GridForecaster`, `SimulationForecaster` |
-| Метрика | `(model, log) → число или таблица metric/value` | `register_metric` |
+| Метрика | `(model, test) → число, dict или таблица metric/value` | `register_metric` |
+| Группа метрик | подкласс `MetricGroup` (`level`, `names`, `compute`) | `SurvivalMetrics`, `NetMetrics`, `LogMetrics`; `register_group` |
 | Рисунок | `Visualizer` | `GraphvizVisualizer`, `MatplotlibVisualizer` |
 
 ## Устройство
@@ -265,25 +332,22 @@ survpm.MatplotlibVisualizer().plot_edge_curves(model, ("A", "B"))   # P(выхо
 | `features` | чтение журналов, признаки на моменты (`values_at`, `at_entry`, `split`) |
 | `log` | подготовка трасс и интервалы на уровне таблиц |
 | `network`, `discovery` | `Network`, `discover`, `DirectlyFollowsBackend` |
-| `models` | `TransitionModel`, `ExponentialTransitionModel`, `HistoryFeatures` |
+| `models` | `EdgeModel` и готовые рёбра (`edges`), `PerEdge`, `ExponentialTransitionModel` (`transitions`), `HistoryFeatures` |
 | `encoding` | `FeatureEncoder` |
 | `process` | `ProcessModel` |
 | `streamdata` | `StreamData`, `DefaultStreamData` |
-| `steps` | `StepDistribution`, `ExponentialStep`, `ChoiceThenTimeStep`, `SampledStep`, `ChoiceThenTimeModel` |
+| `steps` | `StepDistribution`, `ExponentialStep`, `CompetingStep`, `ChoiceThenTimeStep`, `SampledStep`, `ChoiceThenTimeModel` |
 | `selection` | `Selector`, `SampleSelector`, `MostLikelySelector`, `BestSelector`, `WorstSelector` |
 | `censoring` | `Censoring`, `StudyEnd`, `RandomLoss` |
 | `generation` | `LogGenerator`, `ModelGenerator` |
 | `forecasting` | `Forecaster`, `MarkovForecaster`, `GridForecaster`, `SimulationForecaster` |
-| `engine` | `Evaluator` (NLL на журнале) |
-| `metrics` | `evaluate`, `compare`, уровни 1–4, `crossval` |
+| `metrics` | `SurvivalMetrics`, `NetMetrics`, `LogMetrics`, `evaluate`, `compare`, `CrossValidator` |
 | `viz` | `GraphvizVisualizer`, `MatplotlibVisualizer`, `state_graph` |
 | `adapters` | PM4Py (сеть Петри, DFG), Ebi (SDFA) — по требованию |
-| `datasets` | Sepsis, синтетика A–D |
-| `legacy` | прежний API: `CensoredStateNet`, семейства по AIC, кривые на сетке |
+| `datasets` | Sepsis (`load_sepsis_log`), синтетика A–D (`generate_ad_log`, `ad_model`) |
 
 Ядро не импортирует PM4Py (AGPL v3), поэтому лицензию библиотеки можно выбрать свободно.
-Прежнее описание (`choice_then_time`, семейства распределений, признаки в `CensoredStateNet`) —
-`docs/legacy.md`; архитектура v2 — `docs/architecture_survpmv2.md`.
+Архитектура — `docs/base_classes.md`; прежнее описание `CensoredStateNet` — `docs/legacy.md` (только история).
 
 ## Тесты
 
