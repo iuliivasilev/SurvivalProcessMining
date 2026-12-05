@@ -7,7 +7,6 @@ import json
 
 import numpy as np
 
-from .distributions import dist_str
 from .log import censoring_summary
 
 CENSORED = "CENS"
@@ -56,8 +55,8 @@ def state_petri_net(intervals, start, terminal, estimates=None):
 
     Места — наблюдаемые состояния; переход ``src→dst`` — каждая наблюдаемая пара;
     тихий переход ``src→CENS:<reason>`` — каждая встретившаяся причина цензуры.
-    ``estimates`` — необязательный список словарей ``src, dst, p, dist``
-    (``p`` — вероятность выбора, ``dist`` — пара ``(семейство, параметры)``).
+    ``estimates`` — необязательный список словарей ``src, dst, p, describe``
+    (``p`` — вероятность выхода, ``describe`` — подпись модели времени ребра).
     В ``properties`` переходов пишутся ``choice_probability``,
     ``observed_probability``, ``time_distribution`` и ``censor_reason``.
     Возвращает ``(net, initial_marking, final_marking)``; начальная фишка — в ``source``.
@@ -85,7 +84,7 @@ def state_petri_net(intervals, start, terminal, estimates=None):
         fitted = lookup.get((src, dst))
         tr.properties.update(choice_probability=fitted["p"] if fitted else None,
                              observed_probability=float(count / summary.loc[src, "n_visits"]),
-                             time_distribution=fitted["dist"] if fitted else None)
+                             time_distribution=fitted.get("describe") if fitted else None)
         net.transitions.add(tr)
         petri_utils.add_arc_from_to(places[src], tr, net)
         petri_utils.add_arc_from_to(tr, places[dst], net)
@@ -141,7 +140,7 @@ def state_net_decorations(net, reason_labels=None):
             label = f"{tr.name}\nπ выбор={choice:.3f}" if choice is not None else f"{tr.name}\nπ не оценена"
             label += f"\np наблюд.={tr.properties['observed_probability']:.3f}"
             if tr.properties.get("time_distribution"):
-                label += f"\n{dist_str(tr.properties['time_distribution'])}"
+                label += f"\n{tr.properties['time_distribution']}"
             decorations[tr] = dict(label=label, color="white")
     return decorations
 

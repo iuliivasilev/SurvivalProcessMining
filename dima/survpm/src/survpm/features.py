@@ -18,8 +18,8 @@
 
     log = survpm.read_log(path, "case_id", "activity", "timestamp",
                           measurement_activities=["Examination"])
-    model = survpm.CensoredStateNet("Registration", "Discharge").fit(log.events)
-    X = survpm.features.at_entry(model.intervals_, log)
+    log = log.prepare({"starts": ["Registration"], "terminals": ["Discharge"]})
+    X = survpm.features.at_entry(log.intervals(), log)
 """
 import numpy as np
 import pandas as pd
@@ -107,7 +107,7 @@ def read_log(path, case_id, activity, timestamp, static=None, dynamic=None, meas
              exclude=(), sep=","):
     """CSV → :class:`EventLog`; аргументы как у :func:`from_frame`.
 
-    Читает всё как строки без подстановки пропусков (как :func:`survpm.read_csv`), типы
+    Читает всё как строки без подстановки пропусков , типы
     признаков определяет :func:`coerce`.
     """
     raw = pd.read_csv(path, sep=sep, encoding="utf-8-sig", dtype=str, keep_default_na=False)

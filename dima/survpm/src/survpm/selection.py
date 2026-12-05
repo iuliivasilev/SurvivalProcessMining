@@ -10,6 +10,10 @@
             table.loc[table.dst == "Surgery", "weight"] = 0     # запретить переход
             return table                                        # база нормирует веса
 
+Запрет переходов есть у любого правила: ``SampleSelector(forbid=["Surgery"])`` — не входить в
+состояние, ``forbid=[("A", "Surgery")]`` — не идти по ребру; запрещённые выходы получают вес 0,
+остальные нормируются.
+
 Готовые правила: :class:`SampleSelector` (по закону, по умолчанию), :class:`MostLikelySelector`,
 :class:`BestSelector`, :class:`WorstSelector`.
 """
@@ -31,13 +35,39 @@ def law_weights(X, steps):
     return pd.DataFrame(rows, columns=WEIGHT_COLUMNS)
 
 
-class Selector(ABC):
-    """Правило выбора. ``time="sample"`` — время разыгрывается из закона, ``"mean"`` — среднее."""
+def _forbidden(forbid):
+    """``forbid`` → (запрещённые состояния, запрещённые рёбра)."""
+    if isinstance(forbid, str):
+        forbid = [forbid]
+    states, edges = set(), set()
+    for item in forbid or ():
+        if isinstance(item, str):
+            states.add(item)
+        elif isinstance(item, tuple) and len(item) == 2:
+            edges.add(item)
+        else:
+            raise ValueError(f"forbid: состояние или пара (src, dst), получено {item!r}")
+    return frozenset(states), frozenset(edges)
 
-    def __init__(self, time="sample"):
+
+class Selector(ABC):
+    """Правило выбора.
+
+    ``time="sample"`` — время разыгрывается из закона, ``"mean"`` — среднее.
+    ``forbid`` — запрещённые выходы: состояния (``"Admission"``) и рёбра (``("Examination", "Admission")``).
+    """
+
+    def __init__(self, time="sample", forbid=()):
         if time not in ("sample", "mean"):
             raise ValueError('time: "sample" или "mean"')
         self.time = time
+        self.forbid = forbid
+        self._states, self._edges = _forbidden(forbid)
+
+    def allows(self, src, dst):
+        """Разрешён ли переход ``src → dst`` (не попал в ``forbid``)."""
+        forbidden_states, forbidden_edges = getattr(self, "_states", ()), getattr(self, "_edges", ())
+        return dst not in forbidden_states and (src, dst) not in forbidden_edges
 
     @abstractmethod
     def weights(self, X, steps, **kw):
@@ -50,8 +80,8 @@ class Selector(ABC):
             raise ValueError(f"weights должен вернуть колонки {WEIGHT_COLUMNS}")
         lookup = {(c, d): w for c, d, w in table[WEIGHT_COLUMNS].itertuples(index=False)}
         result = []
-        for cid, step in zip(X.case_id, steps):
-            w = np.array([lookup.get((cid, d), 0.) for d in step.dst], float)
+        for cid, state, step in zip(X.case_id, X.state, steps):
+            w = np.array([lookup.get((cid, d), 0.) if self.allows(state, d) else 0. for d in step.dst], float)
             if (w < 0).any() or not np.isfinite(w).all():
                 raise ValueError("Веса должны быть конечными и неотрицательными")
             result.append(w / w.sum() if w.sum() > 0 else w)
@@ -82,7 +112,8 @@ class SampleSelector(Selector):
         return law_weights(X, steps)
 
     def select(self, X, steps, rng, **kw):
-        if self.time != "sample":
+        # Розыгрыш шага целиком — только если веса не переопределены (иначе выбор идёт по весам).
+        if self.time != "sample" or self.forbid or type(self).weights is not SampleSelector.weights:
             return super().select(X, steps, rng, **kw)
         rows = []
         for cid, step, r in zip(X.case_id, steps, rng):
@@ -91,7 +122,7 @@ class SampleSelector(Selector):
         return pd.DataFrame(rows, columns=MOVE_COLUMNS)
 
 
-def _one_hot(X, steps, score, best, target=None):
+def _one_hot(X, steps, score, best, target=None, selector=None):
     """Вес 1 у выхода с наибольшим (``best``) или наименьшим значением ``score``.
 
     При равных значениях: для лучшего — сам ``target``, затем переход в другое состояние, затем
@@ -100,7 +131,8 @@ def _one_hot(X, steps, score, best, target=None):
     """
     rows = []
     for (_, row), step in zip(X.iterrows(), steps):
-        allowed = [j for j, p in enumerate(step.p) if p > 0]
+        allowed = [j for j, p in enumerate(step.p)
+                   if p > 0 and (selector is None or selector.allows(row.state, step.dst[j]))]
         if not allowed:
             continue
         values = np.round(np.asarray(score(row, step, allowed), float), 12)
@@ -117,11 +149,11 @@ def _one_hot(X, steps, score, best, target=None):
 class MostLikelySelector(Selector):
     """Выход с наибольшим p_d; время по умолчанию — среднее."""
 
-    def __init__(self, time="mean"):
-        super().__init__(time)
+    def __init__(self, time="mean", forbid=()):
+        super().__init__(time, forbid)
 
     def weights(self, X, steps, **kw):
-        return _one_hot(X, steps, lambda row, step, allowed: step.p[allowed], True)
+        return _one_hot(X, steps, lambda row, step, allowed: step.p[allowed], True, selector=self)
 
 
 def absorption(model, row, target):
@@ -153,8 +185,8 @@ def absorption(model, row, target):
 class _TargetSelector(Selector):
     best = True
 
-    def __init__(self, target, model=None, time="sample"):
-        super().__init__(time)
+    def __init__(self, target, model=None, time="sample", forbid=()):
+        super().__init__(time, forbid)
         self.target, self.model, self._cache = target, model, {}
 
     def weights(self, X, steps, model=None, **kw):
@@ -169,7 +201,7 @@ class _TargetSelector(Selector):
                 self._cache[key] = absorption(model, row, self.target)
             h = self._cache[key]
             return np.array([h.get(step.dst[j], 0.) for j in allowed])
-        return _one_hot(X, steps, score, self.best, self.target)
+        return _one_hot(X, steps, score, self.best, self.target, selector=self)
 
 
 class BestSelector(_TargetSelector):

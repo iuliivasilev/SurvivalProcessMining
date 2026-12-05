@@ -1,125 +1,130 @@
-"""Оценка обученных моделей: одна точка входа для всех метрик библиотеки, единый формат результата."""
+"""Одна точка входа для метрик: :func:`evaluate` → длинная таблица ``level, model, metric, value``.
+
+Метрики разложены по трём группам (каждая — класс с ``compute(model, test) → {имя: значение}``)::
+
+    survival  SurvivalMetrics   прогноз времени: NLL, Каплан–Майер, log-rank, IBS
+    net       NetMetrics        сеть Петри: fitness, precision, generalization, simplicity, ER, uEMSC
+    log       LogMetrics        синтетика против теста: EMD, CFLD, n-gram, KS по рёбрам, temporal profile
+
+``metrics`` в :func:`evaluate` — ``"all"``, имя группы, ``"nll"`` (три метрики NLL) или имена
+отдельных метрик; список — :func:`available_metrics`. Своя метрика — :func:`register_metric`.
+"""
 from collections.abc import Mapping
-from typing import Protocol
 
 import pandas as pd
 
+from .logs import LogMetrics
+from .net import NetMetrics
+from .survival import NLL, SurvivalMetrics
 
 COLUMNS = ['level', 'model', 'metric', 'value']
+GROUPS = {'survival': SurvivalMetrics, 'net': NetMetrics, 'log': LogMetrics}
+ALIASES = {'nll': list(NLL)}
+_CUSTOM = {}
 
 
-class Metric(Protocol):
-    """A callable ``(model, log)`` returning a scalar or a table with metric/value columns."""
-    def __call__(self, model, log): ...
-
-
-def _nll(model, log):
-    from ..engine import Evaluator
-    return pd.DataFrame(Evaluator(model).run(log).items(), columns=['metric', 'value'])
-
-
-_METRICS = {'nll': _nll}
+def _owner(name):
+    for level, group in GROUPS.items():
+        if name in group.names:
+            return level
+    return None
 
 
 def register_metric(name, func):
-    """Register a model/log callable without replacing an existing metric."""
-    from .registry import LEVELS, METRICS
-    if name in _METRICS or name in METRICS or name in LEVELS or name == 'all':
-        raise ValueError(f'Metric already registered: {name}')
+    """Своя метрика ``func(model, test) → число | dict | таблица metric/value`` (уровень ``custom``)."""
     if not isinstance(name, str) or not name or not callable(func):
-        raise ValueError('A metric needs a nonempty name and a callable')
-    _METRICS[name] = func
+        raise ValueError('Нужны непустое имя и функция')
+    if name in _CUSTOM or name in GROUPS or name in ALIASES or name == 'all' or _owner(name):
+        raise ValueError(f'Metric already registered: {name}')
+    _CUSTOM[name] = func
+
+
+def register_group(name, group):
+    """Своя группа метрик (подкласс :class:`~survpm.metrics.common.MetricGroup`) под именем ``name``."""
+    if name in GROUPS or name in _CUSTOM or name == 'all':
+        raise ValueError(f'Группа уже есть: {name}')
+    GROUPS[name] = group
 
 
 def available_metrics():
-    """Все имена для :func:`evaluate`: ``nll``, свои метрики, уровни ``level1``…``level4`` и их метрики."""
-    from .registry import LEVELS
-    rows = [dict(level='nll', metric='nll')] + [dict(level='custom', metric=n) for n in _METRICS if n != 'nll']
-    rows += [dict(level=level, metric=name) for level, names in LEVELS.items() for name in names]
-    return pd.DataFrame(rows)
+    """Все имена для :func:`evaluate`: ``level, metric`` (группы ``survival``, ``net``, ``log`` и свои)."""
+    rows = [dict(level=level, metric=n) for level, group in GROUPS.items() for n in group.names]
+    rows += [dict(level='custom', metric=n) for n in _CUSTOM]
+    return pd.DataFrame(rows, columns=['level', 'metric'])
 
 
-def long_format(tables, model=None):
-    """Широкие таблицы ``{уровень: DataFrame}`` (старый evaluate, CV) → длинная таблица.
-
-    Колонки ``level, model, metric, value`` (+ ``fold``, если он был). Строки модели без колонки
-    ``model`` получают имя ``model``; модель ``"model"`` переименовывается в ``model``, если задано.
-    """
-    parts = []
-    for level, table in tables.items():
-        table = table.copy()
-        if 'model' not in table.columns:
-            table['model'] = 'model'
-        if model is not None:
-            table['model'] = table['model'].replace('model', model)
-        ids = ['model'] + (['fold'] if 'fold' in table.columns else [])
-        long = table.melt(id_vars=ids, var_name='metric', value_name='value')
-        # Пустые клетки справочной строки train_log — «не применимо»; NaN у модели оставляем.
-        long = long.loc[~((long['model'] == 'train_log') & long['value'].isna())]
-        parts.append(long.assign(level=level))
-    if not parts:
-        return pd.DataFrame(columns=COLUMNS)
-    result = pd.concat(parts, ignore_index=True)
-    extra = ['fold'] if 'fold' in result.columns else []
-    return result[COLUMNS[:2] + extra + COLUMNS[2:]]
-
-
-def evaluate(model, log, metrics='nll', train=None, label='model'):
-    """Метрики уже обученной модели на журнале ``log``; модель не переобучается.
-
-    ``metrics`` — имя, список имён или уровней: ``"nll"`` (NLL с цензурой, v2), свои метрики
-    (:func:`register_metric`), уровни ``"level1"``…``"level4"``, отдельные метрики уровней
-    (``"km_sup"``, ``"ibs"``, …) или ``"all"`` (``nll`` и все уровни). Список — :func:`available_metrics`.
-    Уровни 1–4 считаются через :meth:`ProcessModel.legacy` и требуют обученную модель без
-    признаков (или ``train=`` для необученной). Возвращает длинную таблицу
-    ``level, model, metric, value``; ``label`` — имя модели в колонке ``model``.
-
-    NLL (``nll_per_interval``, ``nll_per_trace``) включает цензурированную экспозицию;
-    неизвестный наблюдаемый переход даёт бесконечный NLL, а не отбрасывается.
-    В ``level4`` такие трассы исключаются, а их доля — ``unseen_share``.
-    """
-    from .registry import LEVELS, METRICS, _expand
+def resolve(metrics, custom=None):
+    """``metrics`` → ``({группа: [имена]}, {своё имя: функция})``."""
+    custom = {**_CUSTOM, **(custom or {})}
     names = [metrics] if isinstance(metrics, str) else list(metrics)
-    own, legacy = [], []
+    groups, own = {}, {}
     for name in names:
         if name == 'all':
-            own.append('nll')
-            legacy.extend(_expand('all'))
-        elif name in _METRICS:
-            own.append(name)
-        elif name in LEVELS or name in METRICS:
-            legacy.extend(_expand(name))
+            for level, group in GROUPS.items():
+                groups.setdefault(level, []).extend(group.names)
+        elif name in GROUPS:
+            groups.setdefault(name, []).extend(GROUPS[name].names)
+        elif name in ALIASES:
+            groups.setdefault('survival', []).extend(ALIASES[name])
+        elif _owner(name):
+            groups.setdefault(_owner(name), []).append(name)
+        elif name in custom:
+            own[name] = custom[name]
         else:
             raise ValueError(f'Unknown metric: {name}; see survpm.metrics.available_metrics()')
-    tables = []
-    for name in dict.fromkeys(own):
-        value = _METRICS[name](model, log)
-        table = value.copy() if isinstance(value, pd.DataFrame) else pd.DataFrame({'metric': [name], 'value': [value]})
-        if not {'metric', 'value'} <= set(table.columns):
+    return {level: list(dict.fromkeys(n)) for level, n in groups.items()}, own
+
+
+def _custom_rows(name, value):
+    if isinstance(value, pd.DataFrame):
+        if not {'metric', 'value'} <= set(value.columns):
             raise ValueError('Metric tables must contain metric/value columns')
-        tables.append(table[['metric', 'value']].assign(level='nll' if name == 'nll' else 'custom', model=label))
-    if legacy:
-        bridge = model.legacy(train) if hasattr(model, 'legacy') else model
-        tables.append(long_format(bridge.evaluate(log, list(dict.fromkeys(legacy))), label))
+        return value[['metric', 'value']].to_dict('records')
+    if isinstance(value, Mapping):
+        return [dict(metric=k, value=v) for k, v in value.items()]
+    return [dict(metric=name, value=value)]
+
+
+def evaluate(model, test, metrics='all', *, forecaster=None, synthetic=None, train=None, seed=0,
+             label='model', custom=None):
+    """Метрики обученной модели на журнале ``test``; модель не переобучается.
+
+    ``forecaster`` — прогноз для метрик выживания (по умолчанию ``model.default_forecaster()``);
+    ``synthetic`` — свой синтетический журнал для метрик журналов (по умолчанию генерация моделью
+    «как тест», ``seed``); ``train`` — обучающий журнал для IBS и сети Петри, если модель обучена
+    не через ``fit``. ``label`` — имя модели в колонке ``model``.
+    Возвращает длинную таблицу ``level, model, metric, value``.
+    """
+    groups, own = resolve(metrics, custom)
+    context = dict(forecaster=forecaster, synthetic=synthetic, train=train, seed=seed)
+    tables = [GROUPS[level](names).table(model, test, label, **context) for level, names in groups.items()]
+    rows = [dict(level='custom', model=label, **row)
+            for name, func in own.items() for row in _custom_rows(name, func(model, test))]
+    if rows:
+        tables.append(pd.DataFrame(rows))
     if not tables:
         return pd.DataFrame(columns=COLUMNS)
     return pd.concat(tables, ignore_index=True)[COLUMNS]
 
 
-def compare(models, log, metrics='nll', train=None):
+def compare(models, test, metrics='all', **kw):
     """Одна таблица ``level, model, metric, value`` для словаря ``{имя: модель}`` или списка
     (имена ``model_0``, ``model_1``, …)."""
     models = models.items() if isinstance(models, Mapping) else ((f'model_{i}', m) for i, m in enumerate(models))
-    tables = [evaluate(model, log, metrics, train=train, label=name) for name, model in models]
+    tables = [evaluate(model, test, metrics, label=name, **kw) for name, model in models]
     return pd.concat(tables, ignore_index=True) if tables else pd.DataFrame(columns=COLUMNS)
 
 
-def compare_networks(reference, estimated, state_mapping=None):
-    """Compare directed topology only, accepting Network or ProcessModel.
+def wide(table):
+    """Длинная таблица → строки ``level, metric``, колонки — модели (и фолды, если есть)."""
+    columns = ['model'] + (['fold'] if 'fold' in table.columns else [])
+    return table.pivot_table(index=['level', 'metric'], columns=columns, values='value', sort=False)
 
-    state_mapping maps estimated labels into reference labels; unmapped labels
-    retain their names. Probabilities and fitted parameters are not compared.
-    An empty predicted/reference edge set has precision/recall one respectively.
+
+def compare_networks(reference, estimated, state_mapping=None):
+    """Сравнение рёбер двух сетей (``Network`` или ``ProcessModel``): precision, recall, f1, пропущенные и лишние.
+
+    ``state_mapping`` переводит имена оценённой сети в имена эталона. Вероятности и время не сравниваются.
     """
     mapping = state_mapping or {}
     ref = getattr(reference, 'network', reference)
@@ -130,8 +135,13 @@ def compare_networks(reference, estimated, state_mapping=None):
     common = len(expected & found)
     precision = common/len(found) if found else 1.
     recall = common/len(expected) if expected else 1.
+
     def edges(values):
         return pd.DataFrame(sorted(values, key=repr), columns=['src', 'dst'])
     return dict(precision=precision, recall=recall,
                 f1=2*precision*recall/(precision+recall) if precision+recall else 0.,
                 missing=edges(expected-found), extra=edges(found-expected))
+
+
+__all__ = ['evaluate', 'compare', 'wide', 'available_metrics', 'register_metric', 'register_group',
+           'compare_networks', 'SurvivalMetrics', 'NetMetrics', 'LogMetrics']

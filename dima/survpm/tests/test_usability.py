@@ -28,8 +28,6 @@ def test_bounds_come_from_rules():
     assert survpm.Network.discover(log).edges.equals(network.edges)
     model = survpm.ProcessModel().fit(log)
     assert set(model.network.edges.itertuples(index=False, name=None)) == set(network.edges.itertuples(index=False, name=None))
-    legacy = survpm.CensoredStateNet().fit(log)
-    assert (legacy.start, legacy.terminal) == ('A', 'D')
 
 
 def test_select_split_and_folds_keep_whole_cases():
@@ -59,30 +57,24 @@ def test_streams_are_reusable_and_built_from_logs():
         [c[4:] for c in starts.index]).values).all()
 
 
-def test_evaluate_one_long_table_with_legacy_levels():
+def test_evaluate_one_long_table_by_groups():
     truth, train = generated(200, seed=1)
     _, test = generated(80, seed=2)
     model = survpm.ProcessModel().fit(train)
-    table = survpm.evaluate(model, test, ['nll', 'level4'])
+    table = survpm.evaluate(model, test, ['nll', 'km_sup'])
     assert list(table.columns) == ['level', 'model', 'metric', 'value']
-    assert set(table.level) == {'nll', 'level4'}
-    nll = table.set_index(['level', 'metric']).value
-    assert nll[('nll', 'nll_per_interval')] == pytest.approx(nll[('level4', 'nll_per_interval')])
-    with pytest.raises(ValueError, match='train'):
-        survpm.evaluate(truth, test, 'level4')
-    assert np.isfinite(survpm.evaluate(truth, test, 'level4', train=train).value).all()
+    assert set(table.level) == {'survival'}
+    assert table.metric.tolist() == ['unseen_share', 'nll_per_interval', 'nll_per_trace', 'km_sup']
+    assert table.value.equals(model.metrics(test, ['nll', 'km_sup']).value)
+    assert np.isfinite(survpm.evaluate(truth, test, 'nll').value).all()
     both = survpm.compare({'fit': model, 'truth': truth}, test, 'nll')
     assert both.model.unique().tolist() == ['fit', 'truth']
     assert 'km_sup' in set(survpm.available_metrics().metric)
 
 
-def test_legacy_bridge_uses_same_rates(tmp_path):
+def test_save_and_load(tmp_path):
     _, train = generated(150, seed=3)
     model = survpm.ProcessModel().fit(train)
-    bridge = model.legacy()
-    assert bridge.transitions_ is model.transitions
-    assert {(e['src'], e['dst']): e['p'] for e in bridge.edges_} == pytest.approx(
-        model.edges_table().set_index(['src', 'dst']).p.to_dict())
     path = tmp_path / 'model.pkl'
     model.save(path)
     loaded = survpm.ProcessModel.load(path)
@@ -94,9 +86,7 @@ def test_featured_model_has_clear_limits():
     rows = [(c, ORIGIN, 'x', float(i % 4)) for i, c in enumerate(log.case_ids)]
     log = log.add_measurements(pd.DataFrame(rows, columns=MEASUREMENT_COLUMNS))
     model = survpm.ProcessModel().fit(log, features=['x'])
-    assert np.isfinite(survpm.evaluate(model, log).value).all()
-    with pytest.raises(NotImplementedError, match='признак'):
-        survpm.evaluate(model, log, 'level4')
+    assert np.isfinite(survpm.evaluate(model, log, ['nll', 'km_sup', 'logrank_p']).value).all()
 
 
 def test_graphviz_pictures():
@@ -113,9 +103,9 @@ def test_graphviz_pictures():
 
 def test_cross_validator_reads_rules():
     pytest.importorskip('sklearn')
-    from survpm.metrics.crossval import CrossValidator
+    from survpm.metrics import CrossValidator, summarize
     _, log = generated(60, seed=7)
-    result = CrossValidator(k=3).add_metrics('level4').run(log, progress=None)
-    long = survpm.long_format(result)
-    assert {'level', 'model', 'fold', 'metric', 'value'} <= set(long.columns)
-    assert set(long.model) == {'naive', 'censor_aware'}
+    result = CrossValidator(k=3).add_metrics('nll').run(log, progress=None)
+    assert list(result.columns) == ['fold', 'level', 'model', 'metric', 'value']
+    assert set(result.model) == {'naive', 'censor_aware'} and set(result.fold) == {0, 1, 2}
+    assert summarize(result).shape == (3, 4)

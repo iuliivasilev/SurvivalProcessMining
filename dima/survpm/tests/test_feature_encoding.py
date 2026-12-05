@@ -4,11 +4,11 @@ import pandas as pd
 import pytest
 
 from survpm import DefaultHistoryFeatures, EventLog, Network, ProcessModel
-from survpm.covariates import FeatureEncoder
+from survpm.encoding import FeatureEncoder
 from survpm.features import MEASUREMENT_COLUMNS
 from survpm.models.features import HistoryFeatures
 from survpm.process import entry_features
-from survpm.transitions import ExponentialTransitionModel
+from survpm.models.transitions import ExponentialTransitionModel
 
 
 def test_encoder_clips_to_training_range():
@@ -41,7 +41,6 @@ def test_transition_model_keeps_encoder_options():
                            observed=True, reason=''))
     fitted = model.fit(iv, Network.from_edges([('A', 'B')], ['A'], ['B']), pd.DataFrame({'x': [1., 5., 9.]}, index=iv.index))
     assert fitted.encoder.clip is False and fitted.encoder.log_features == ['x']
-    assert fitted.condition({'x': 2.}).clip is False
 
 
 def ts(day):

@@ -76,19 +76,6 @@ def test_fit_and_update_leave_input_model_and_frames_unchanged():
     assert len(updated.training) == 6
 
 
-def test_picker_selects_from_sampled_times_and_survives_fit_condition():
-    from survpm.models.transitions import MinTimePicker
-    assert MinTimePicker().pick({'B': 5., 'D': 2.}, np.random.default_rng(2)) == ('D', 2.)
-    class LastPicker:
-        def pick(self, times, rng):
-            dst = list(times)[-1]
-            return dst, times[dst]
-    model = ProcessModel(graph(), picker=LastPicker()).fit(event_log())
-    assert model.next_transition('A', {}, [], np.random.default_rng(1))[0] == 'D'
-    conditioned = model.transitions.condition({})
-    assert conditioned.next_transition('A', {}, [], np.random.default_rng(1))[0] == 'D'
-
-
 def test_process_fit_keeps_training_log_and_observed_edge_kernel():
     original = ProcessModel(graph())
     log = event_log()

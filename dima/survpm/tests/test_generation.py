@@ -169,11 +169,14 @@ def test_generated_dynamic_features_are_written_as_measurements():
     assert len(values) and values.between(0, 1).all()
 
 
-def test_generate_ad_log_matches_generate_ad():
-    raw, censoring = survpm.datasets.generate_ad(200, seed=4)
+def test_generate_ad_log_is_prepared_and_censored():
     log = survpm.datasets.generate_ad_log(200, seed=4)
-    assert log.events.case_id.nunique() == raw.case_id.nunique() == 200
-    assert (log.observation.event == 0).sum() == len(censoring)
+    assert log.events.case_id.nunique() == 200 and log.rules['terminals'] == ['D']
+    assert set(log.observation.reason) <= {'', 'lost', 'study_end'}
+    assert (log.observation.event == 0).sum() > 0
+    assert (log.observation.end <= pd.Timestamp('2025-04-01', tz='UTC')).all()
+    again = survpm.datasets.generate_ad_log(200, seed=4)
+    pd.testing.assert_frame_equal(log.events, again.events)
 
 
 def test_starts_restart_objects_of_a_log():
@@ -224,3 +227,16 @@ def test_replaceable_model_and_history_features_in_generation():
     trained = survpm.ProcessModel(net).fit(log, features=['history_visits'])
     assert 'history_visits' in trained.transitions.encoder.columns_
 
+
+
+def test_sample_selector_with_overridden_weights_is_used_in_generation():
+    net = survpm.Network.from_edges([('A', 'B'), ('A', 'D'), ('B', 'D')], ['A'], ['D'])
+    model = survpm.ProcessModel(net, survpm.ExponentialTransitionModel({('A', 'B'): 5., ('A', 'D'): 1., ('B', 'D'): 1.}))
+
+    class NoB(survpm.SampleSelector):
+        def weights(self, X, steps, **kw):
+            w = super().weights(X, steps, **kw)
+            w.loc[w.dst == 'B', 'weight'] = 0.
+            return w
+    log = survpm.ModelGenerator(model, selector=NoB(), seed=1).generate(survpm.EventLog.start(50, 'A'))
+    assert 'B' not in set(log.events.activity)

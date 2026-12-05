@@ -30,13 +30,16 @@ def test_minimum_time_winner_and_waiting_distribution():
     assert np.mean([t for _, t in samples]) == pytest.approx(.25, abs=.01)
 
 
-def test_censored_state_net_default_uses_competing_likelihood_and_grid():
-    model = survpm.CensoredStateNet('A', 'D').fit(intervals=intervals())
-    assert model.transition_mode == 'min_time'
-    assert model.nll(intervals())['nll_per_interval'] == pytest.approx((2*np.log(6)+2)/3)
+def test_competing_likelihood_and_grid_forecast():
+    net = survpm.Network.from_edges([('A', 'B'), ('A', 'D')], ['A'], ['D'])
+    transitions = survpm.ExponentialTransitionModel().fit(intervals(), net)
+    model = survpm.ProcessModel(net, transitions)
+    assert -transitions.log_likelihood(intervals())/3 == pytest.approx((2*np.log(6)+2)/3)
     # A->B is a dead end; A->D is half the exits, total exit rate 1/3.
-    assert model.survival([3.], method='grid')[0] == pytest.approx(.5+.5*np.exp(-1), abs=.002)
-    assert model.residual_survival('A', 20., [3.])[0] == pytest.approx(.5+.5*np.exp(-1), abs=.002)
+    for elapsed in (0., 20.):
+        X = pd.DataFrame(dict(case_id=['x'], state=['A'], elapsed=[elapsed]))
+        S = survpm.GridForecaster(model, terminals=['D']).cumulative_incidence(X, np.array([3.]))
+        assert 1 - S.cdf.iloc[0] == pytest.approx(.5+.5*np.exp(-1), abs=.002)
 
 
 def test_features_recover_rate_difference():
@@ -46,11 +49,11 @@ def test_features_recover_rate_difference():
     duration = rng.exponential(1/rate)
     iv = pd.DataFrame(dict(case_id=np.arange(len(x)), src='A', dst='D', duration=duration,
                            observed=True, reason=''))
-    m = survpm.CensoredStateNet('A', 'D', feature_columns=['x'], l2=0).fit(intervals=iv, X=pd.DataFrame({'x': x}))
-    low = m.for_features({'x': -1}).completion_times(10000, 1).mean()
-    high = m.for_features({'x': 1}).completion_times(10000, 1).mean()
-    assert low/high == pytest.approx(np.exp(1.4), rel=.15)
-    assert m.coefficients_table()['rate'].iloc[0] == pytest.approx(.7, abs=.12)
+    net = survpm.Network.from_edges([('A', 'D')], ['A'], ['D'])
+    m = survpm.ExponentialTransitionModel(l2=0).fit(iv, net, pd.DataFrame({'x': x}))
+    low, high = (m.transition_parameters('A', {'x': v})['D'] for v in (-1, 1))
+    assert high/low == pytest.approx(np.exp(1.4), rel=.15)
+    assert m.coefficients[('A', 'D')][0] * np.std(x) == pytest.approx(.7, abs=.12)
 
 
 def test_generation_is_reproducible_and_horizon_censors():
@@ -103,7 +106,7 @@ def test_process_fit_roundtrip_multiple_terminals_and_evaluator():
                           columns=['case_id','activity','timestamp'])
     model = survpm.ProcessModel(graph()).fit(events)
     assert model.transition_parameters('A') == pytest.approx({'B': 1/3, 'D': 1/3})
-    assert survpm.Evaluator(model).run(events)['nll_per_interval'] == pytest.approx(np.log(3)+1)
+    assert model.nll(events)['nll_per_interval'] == pytest.approx(np.log(3)+1)
 
 
 def test_zero_event_edge_and_invalid_feature_alignment():
@@ -117,9 +120,10 @@ def test_zero_event_edge_and_invalid_feature_alignment():
         model.fit(iv, net, pd.DataFrame({'x':[1,2,3]}, index=[4,5,6]))
 
 
-def test_min_time_rejects_nonexponential_instead_of_silent_switch():
-    with pytest.raises(NotImplementedError, match='exponential'):
-        survpm.CensoredStateNet('A','D', candidates=('weibull',)).fit(intervals=intervals())
+def test_rates_only_for_exponential_edges():
+    model = survpm.PerEdge('weibull').fit(intervals(), graph())
+    with pytest.raises(NotImplementedError, match='экспоненциальн'):
+        model.transition_parameters('A')
 
 
 def test_forecast_unchanged_when_future_real_measurements_are_changed():
@@ -190,8 +194,8 @@ def test_forecast_does_not_add_fake_visit_at_as_of():
 
 
 def test_entry_counts_are_preserved_in_diagnostics_and_profile():
-    m = survpm.CensoredStateNet('A','D').fit(intervals=intervals())
-    assert m.edges_table().n_completed.tolist() == [1,1]
+    m = survpm.ExponentialTransitionModel().fit(intervals(), graph())
+    assert m.diagnostics.n_completed.tolist() == [1,1]
 
 
 def test_replacement_history_builder_receives_only_past_data():

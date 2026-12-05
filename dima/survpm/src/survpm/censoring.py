@@ -61,14 +61,22 @@ class AnyOf(Censoring):
 
 
 class StudyEnd(Censoring):
-    """Конец исследования: ``days`` дней от первого события объекта."""
+    """Конец исследования: ``days`` дней от первого события объекта или общая дата ``date``."""
     reason = "study_end"
 
-    def __init__(self, days):
-        self.days = float(days)
+    def __init__(self, days=None, date=None):
+        if (days is None) == (date is None):
+            raise ValueError("StudyEnd: задайте days или date")
+        self.days = None if days is None else float(days)
+        self.date = None if date is None else pd.Timestamp(date)
+        if self.date is not None and self.date.tzinfo is None:
+            self.date = self.date.tz_localize("UTC")
 
     def times(self, log, rng, **kw):
-        return _starts(log) + self.days*DAY
+        start = _starts(log)
+        if self.date is not None:
+            return pd.Series(self.date, index=start.index)
+        return start + self.days*DAY
 
 
 class RandomLoss(Censoring):

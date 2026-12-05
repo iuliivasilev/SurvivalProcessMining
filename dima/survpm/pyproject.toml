@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "survpm"
-version = "0.3.0"
+version = "0.4.0"
 description = "Стохастические сети состояний с правым цензурированием, оцениваемые по журналам событий"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -12,7 +12,7 @@ dependencies = ["numpy>=1.24", "pandas>=2.0", "scipy>=1.10"]
 
 [project.optional-dependencies]
 pm4py = ["pm4py>=2.7", "graphviz"]
-metrics = ["pm4py>=2.7", "graphviz", "ebi-pm", "pot", "jellyfish", "lifelines", "scikit-survival", "scikit-learn"]
+metrics = ["pm4py>=2.7", "graphviz", "ebi-pm", "pot", "jellyfish", "scikit-survival"]
 test = ["pytest"]
 
 [tool.setuptools.packages.find]
