@@ -54,7 +54,7 @@ class CrossValidator:
     def run(self, log, progress=print, **kw):
         """Длинная таблица ``fold, level, model, metric, value``. ``kw`` передаются в :func:`evaluate`."""
         if not self.metrics and not self.custom:
-            raise ValueError("Метрики не выбраны: add_metrics('all'), add_metrics('survival'), add_metrics('km_sup') …")
+            raise ValueError("No metrics selected: add_metrics('all'), add_metrics('survival'), add_metrics('km_sup') …")
         groups, _ = resolve(self.metrics, self.custom)
         names = [n for level in groups for n in groups[level]] + list(self.custom)
         net_names = [n for n in groups.get('net', []) if n in PETRI]
@@ -69,7 +69,7 @@ class CrossValidator:
                 table = NetMetrics(net_names).table(inductive_net(train), test, 'inductive')
                 tables.append(table.assign(fold=index))
             if progress:
-                progress(f'фолд {index + 1}/{self.k} готов')
+                progress(f'fold {index + 1}/{self.k} done')
         result = pd.concat(tables, ignore_index=True)
         return result[['fold'] + COLUMNS]
 

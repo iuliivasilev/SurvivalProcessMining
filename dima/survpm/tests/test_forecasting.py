@@ -44,13 +44,13 @@ def test_abstract_method_is_required_and_answer_is_checked():
     class Decreasing(Forecaster):
         def cumulative_incidence(self, X, times, **kw):
             return pd.DataFrame(dict(horizon=times, outcome='D', cdf=np.linspace(.9, .1, len(times))))
-    with pytest.raises(ValueError, match='убывает'):
+    with pytest.raises(ValueError, match='decreases'):
         Decreasing(terminals=['D']).survival(log_of(('c', [('A', 0)])), [1., 2.])
 
     class TooMuch(Forecaster):
         def cumulative_incidence(self, X, times, **kw):
             return pd.DataFrame([dict(horizon=t, outcome=k, cdf=.7) for t in times for k in self.terminals])
-    with pytest.raises(ValueError, match='больше 1'):
+    with pytest.raises(ValueError, match='exceeds 1'):
         TooMuch(terminals=['D', 'E']).terminal_probs(log_of(('c', [('A', 0)])), [1.])
 
 
@@ -110,7 +110,7 @@ def test_grid_handles_non_exponential_time_and_elapsed():
     from scipy import stats
     exact = (stats.gamma(3).cdf(2 + t) - stats.gamma(3).cdf(2)) / stats.gamma(3).sf(2)
     assert GridForecaster(truth).terminal_probs(log, t).probability.to_numpy() == pytest.approx(exact, abs=1e-5)
-    with pytest.raises(ValueError, match='экспоненциальный'):
+    with pytest.raises(ValueError, match='exponential'):
         MarkovForecaster(truth).survival(log, t)
 
 

@@ -10,7 +10,7 @@ def prepared(model, log):
     if hasattr(model, '_prepared'):
         return model._prepared(log)[0]
     if log.rules is None:
-        raise ValueError('Передайте журнал после prepare(rules)')
+        raise ValueError('Pass a log after prepare(rules)')
     return log
 
 
@@ -31,7 +31,7 @@ def selected(names, available, group):
     names = [names] if isinstance(names, str) else list(names)
     unknown = [n for n in names if n not in available]
     if unknown:
-        raise ValueError(f'{group}: нет метрик {unknown}; есть {list(available)}')
+        raise ValueError(f'{group}: unknown metrics {unknown}; available {list(available)}')
     return names
 
 

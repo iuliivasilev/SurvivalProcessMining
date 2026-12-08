@@ -15,7 +15,7 @@
     model.metrics(test)                                               # survival / net / log, одна таблица
     model.plot()                                                      # сеть: p и модель каждого ребра
 """
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 from . import datasets, features, generation, forecasting
 from .eventlog import EventLog, process_bounds
@@ -25,7 +25,7 @@ from .network import Network
 from .discovery import PetriBackend, DirectlyFollowsBackend, discover
 from .adapters import Pm4pyBackend
 from .models import (EdgeModel, ExponentialEdge, ParametricEdge, WeibullEdge, LognormalEdge, GammaEdge,
-                     LogLogisticEdge, edge_model, register_edge_model,
+                     LogLogisticEdge, AutoEdge, edge_model, register_edge_model, register_model,
                      TransitionModel, PerEdge, ExponentialTransitionModel,
                      register_transition_model, create_transition_model,
                      DefaultHistoryFeatures, LatentModel)
@@ -57,7 +57,7 @@ __all__ = [
     "EventLog", "process_bounds", "read_log", "censoring_summary", "prepare", "intervals", "datasets", "features",
     "Network", "PetriBackend", "DirectlyFollowsBackend", "Pm4pyBackend", "discover",
     "EdgeModel", "ExponentialEdge", "ParametricEdge", "WeibullEdge", "LognormalEdge", "GammaEdge",
-    "LogLogisticEdge", "edge_model", "register_edge_model",
+    "LogLogisticEdge", "AutoEdge", "edge_model", "register_edge_model", "register_model",
     "TransitionModel", "PerEdge", "ExponentialTransitionModel", "register_transition_model",
     "create_transition_model", "HistoryFeatures", "DefaultHistoryFeatures", "LatentModel", "FeatureEncoder",
     "ProcessModel", "StreamData", "DefaultStreamData",

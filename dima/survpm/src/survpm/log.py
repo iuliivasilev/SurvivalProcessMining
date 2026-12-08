@@ -28,7 +28,7 @@ def prepare(raw, start, terminal, observation_end=None, reason="lost", repeats="
     иначе её последняя запись. ``reason`` — причина цензуры: строка или Series по ``case_id``.
     """
     if repeats not in REPEATS:
-        raise ValueError(f"repeats={repeats!r}; допустимо: {REPEATS}")
+        raise ValueError(f"repeats={repeats!r}; allowed: {REPEATS}")
     raw = raw.sort_values(["case_id", "timestamp"], kind="stable")
     parts, case_rows = [], []
     for case_id, group in raw.groupby("case_id", sort=False):
@@ -55,7 +55,7 @@ def prepare(raw, start, terminal, observation_end=None, reason="lost", repeats="
         case_rows.append(dict(case_id=case_id, entry=group["timestamp"].iloc[0], end=end, event=int(event),
                               reason="" if event else case_reason, last_state=activities[-1]))
     if not parts:
-        raise ValueError(f"Ни одна трасса не содержит start={start!r}")
+        raise ValueError(f"No trace contains start={start!r}")
     log = pd.concat(parts)[COLUMNS].reset_index(drop=True)
     cases = pd.DataFrame(case_rows)
     cases["duration"] = (cases["end"] - cases["entry"]) / DAY

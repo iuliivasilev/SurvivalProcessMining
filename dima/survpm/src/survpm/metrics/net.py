@@ -56,7 +56,7 @@ class NetMetrics(MetricGroup):
         is_net = isinstance(model, tuple)
         log = test if is_net else prepared(model, test)
         if is_net and log.rules is None:
-            raise ValueError('Для готовой сети передайте журнал после prepare(rules)')
+            raise ValueError('For a ready-made net pass a log after prepare(rules)')
         net, im, fm = model if is_net else model.to_pm4py(censoring=False)
         frame = to_pm4py_log(log.events)
         complete = set(log.observation.loc[log.observation.event == 1, 'case_id'])

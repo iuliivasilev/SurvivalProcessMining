@@ -24,14 +24,14 @@ class FeatureEncoder:
         numbers = pd.to_numeric(values, errors="coerce")
         if column in getattr(self, "log_features", ()):
             if (numbers < 0).any():
-                raise ValueError(f"log_features: отрицательные значения признака {column}")
+                raise ValueError(f"log_features: feature {column} has negative values")
             numbers = np.log1p(numbers)
         return numbers
 
     def fit(self, X):
         unknown = set(self.log_features) - set(X.columns)
         if unknown:
-            raise ValueError(f"log_features нет среди признаков: {sorted(unknown)}")
+            raise ValueError(f"log_features not among features: {sorted(unknown)}")
         self.columns_ = list(X.columns)
         self.numeric_, self.categories_, self.medians_ = [], {}, {}
         for column in self.columns_:
@@ -41,7 +41,7 @@ class FeatureEncoder:
                 self.numeric_.append(column)
                 self.medians_[column] = numbers.median() if numbers.notna().any() else 0.
             elif column in self.log_features:
-                raise ValueError(f"log_features: признак {column} не числовой")
+                raise ValueError(f"log_features: feature {column} is not numeric")
             else:
                 self.categories_[column] = sorted(values.astype(object).fillna("<missing>").astype(str).unique())
         frame = self._frame(X)
@@ -56,12 +56,12 @@ class FeatureEncoder:
     def _frame(self, X):
         missing = set(self.columns_) - set(X.columns)
         if missing:
-            raise ValueError(f"Нет признаков X: {sorted(missing)}")
+            raise ValueError(f"Missing features in X: {sorted(missing)}")
         out = {}
         for column in self.numeric_:
             values = self._numbers(column, X[column])
             if np.isinf(values).any():
-                raise ValueError(f"Бесконечные значения признака {column}")
+                raise ValueError(f"Infinite values in feature {column}")
             out[column] = values.fillna(self.medians_[column])
             out[f"{column}__missing"] = values.isna().astype(float)
         for column, categories in self.categories_.items():

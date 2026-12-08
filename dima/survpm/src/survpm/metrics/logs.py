@@ -89,7 +89,7 @@ def _ldm():
         from log_distance_measures.cycle_time_distribution import cycle_time_distribution_distance
         from log_distance_measures.n_gram_distribution import n_gram_distribution_distance
     except ImportError as error:
-        raise ImportError("Нужен log-distance-measures: pip install --ignore-requires-python "
+        raise ImportError("log-distance-measures is required: pip install --ignore-requires-python "
                           "log-distance-measures jellyfish pulp") from error
     ids = EventLogIDs(case='case_id', activity='activity', start_time='timestamp', end_time='timestamp')
     return dict(

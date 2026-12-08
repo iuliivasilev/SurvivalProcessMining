@@ -17,6 +17,8 @@ ProcessModel ── network: какие рёбра есть (DFG по журна
                     └─ edges: {(src, dst): EdgeModel}      ← обученная модель каждого ребра
 ```
 
+Все выводы библиотеки (подписи рёбер, `repr`, таблицы, предупреждения и ошибки) — на английском.
+
 ## Установка
 
 ```bash
@@ -78,6 +80,7 @@ model.save("sepsis.pkl"); survpm.ProcessModel.load("sepsis.pkl")
 | Разбиение | `log.split(seed=1, ratio=.8)`; без seed — первые объекты; `log.split("temporal", cutoff=...)` |
 | Фолды | `log.folds(k=5, seed=2026)` — список `(train, test)`, доля цензуры в фолдах одинакова |
 | Признаки на момент | `log.features_at(case_id, t)`, `DefaultStreamData().at(log.cut(t))`, `survpm.features.at_entry(intervals, log)` |
+| Проверка журнала | `log.check()` — таблица `issue, n, share, examples, hint` |
 
 Правила, заданные в `prepare`, сохраняются в `log.rules`. Начальные и терминальные состояния
 дальше **не нужно повторять**: их берут `discover`, `DirectlyFollowsBackend`, `Pm4pyBackend`,
@@ -86,6 +89,31 @@ model.save("sepsis.pkl"); survpm.ProcessModel.load("sepsis.pkl")
 
 `repeats`: `"simultaneous"` (по умолчанию) склеивает одинаковые состояния в один момент,
 поздний повтор остаётся петлёй `s → s`; `"collapse"` склеивает всю серию; `"keep"` — ничего.
+
+`log.check()` перечисляет то, что стоит посмотреть до обучения: пропуски времени и активности
+(`missing_timestamp`, `missing_activity`), одинаковые события в один момент (`duplicate_event`),
+трассы без начального состояния (`no_start`), события после терминала (`after_terminal`),
+завершённые трассы без терминала, нулевые ожидания (`zero_duration`) и цензуру в момент последнего
+события (`censoring_at_last_event`). Пустая таблица — замечаний нет.
+
+### Ограничение Sepsis: нет момента конца наблюдения
+
+В журнале Sepsis нет даты выгрузки, поэтому незавершённая трасса цензурируется в момент своего
+последнего события: `log.check()` показывает `censoring_at_last_event` у 268 из 268
+цензурированных трасс (100%). Цензурированное ожидание в последнем состоянии тогда ≈ 0 дней и почти
+ничего не добавляет к правдоподобию, так что модель с цензурой на Sepsis почти совпадает с наивной
+(`use_censoring=False`). Учёт цензуры проверяется на синтетике (A–D, `RandomLoss` + `StudyEnd`),
+где момент конца наблюдения известен. Если дата выгрузки журнала известна, её стоит передать как
+`end` в `observation` (общий для всех незавершённых трасс).
+
+### Ограничение: прогноз от старта с признаками-замерами
+
+Прогноз «от регистрации» берёт признаки на момент регистрации. На Sepsis анализов там ещё нет, у всех
+`CRP__missing` = 1 и т.п., а в обучении «анализа нет» на входе в следующие состояния — редкая группа быстро
+уходящих пациентов. Модель переносит это ускорение на весь путь: S(7 дн) 0.17 вместо 0.37 по Каплану–Майеру,
+`km_sup` ≈ 0.3–0.4, хотя NLL у неё лучшая. `SimulationForecaster` не помогает, потому что генератор не
+порождает новых замеров. Для прогноза от старта берите статические признаки; замеры — для прогноза по ходу
+процесса (`test.cut(t)`). Генерация замеров (своя `StreamData`) — следующий шаг.
 
 ## Структура: `Network` и discovery
 
@@ -109,6 +137,32 @@ featured = survpm.ProcessModel(network, survpm.ExponentialTransitionModel(log_fe
     train, features=["Age", *labs, "history_visits", "history_elapsed_days"])
 ```
 
+```python
+model                                     # ProcessModel(states=…, edges=…, transitions=PerEdge(auto), features=[…], fitted)
+model.summary()                           # по ребру: src, dst, family, model, n_completed, p, mean_days
+model.feature_effects()                   # влияние признаков на время каждого ребра (ниже)
+model.save("m.pkl", keep_data=False)      # без обучающих данных: 1.1 МБ → 6 КБ на Sepsis, прогноз тот же
+```
+
+**Предупреждения о признаках.** `model.predict(X)` предупреждает, если модель обучена без признаков,
+а в `X` они есть («Model was fitted without features: columns [...] are ignored»), и если обучена с признаками,
+а в `X` каких-то нет («Features [...] missing in X: training median used»). Генератор и прогноз вызывают `predict` без этой проверки.
+
+**Влияние признаков.** `model.feature_effects()` — таблица `src, dst, family, feature, sd, coef,
+time_ratio, effect`. `coef` — β для стандартизованного признака (+1 sd); `time_ratio` — во сколько
+раз меняется время на ребре при +1 sd: у экспоненты `exp(−β)` (β — множитель интенсивности), у AFT-семейств
+`exp(β)` (β — множитель масштаба). `effect`: `slower` (time_ratio > 1), `faster` (< 1), `none`. Знак
+находит максимум правдоподобия: если при больших значениях признака объекты уходят по ребру раньше,
+чем при малых, выгоднее β со знаком `faster`.
+
+**Признаки, меняющиеся внутри состояния.** По умолчанию признаки берутся на входе в состояние.
+`fit(train, features=..., time_varying=True)` режет каждое ожидание на куски по моментам новых
+замеров (`features.split`): кусок до замера заканчивается цензурой, кусок после — с новыми
+значениями. Для экспоненты это точная модель с кусочно-постоянной интенсивностью; для других
+семейств — `NotImplementedError` (время в состоянии не сбрасывается в начале куска). Прогноз и
+генерация тогда берут признаки на момент «сейчас» (`DefaultStreamData(at="now")`). На Sepsis эффект
+мал: Examination — отдельное состояние, анализы приходят на входе в него, новых кусков 12 из 6002.
+
 ### Модель времени на рёбрах: `EdgeModel` и `PerEdge`
 
 ```python
@@ -117,6 +171,33 @@ survpm.ProcessModel(network, survpm.PerEdge("weibull", overrides={("Admission", 
 model.transitions.edges[("A", "B")]                                 # обученная модель ребра
 model.transitions.describe("A", "B")                               # её подпись (на графе и в edges_table)
 ```
+
+**Автоматический выбор семейства.** `transitions="auto"` обучает на каждом ребре все готовые
+семейства (exponential, weibull, lognormal, gamma, loglogistic) и берёт лучшее по AIC
+(`AutoEdge`). В `edges[(s, d)]` лежит сама выбранная модель, сравнение кандидатов — в
+`model.transitions.selection` (`src, dst, family, k, loglik, aic, bic, chosen`):
+
+```python
+auto = survpm.ProcessModel(network, "auto").fit(train)
+auto.transitions.selection.query("chosen")                          # какое семейство выбрано на каждом ребре
+survpm.PerEdge(survpm.AutoEdge(candidates=["exponential", "weibull"], criterion="bic"))   # свой список и BIC
+```
+
+AIC = 2k − 2 log L (log L — правдоподобие с цензурой на заходах в s, k — число параметров). При
+равенстве выигрывает кандидат, стоящий раньше в списке, поэтому у ребра без переходов остаётся
+экспонента. На Sepsis (split seed=1) тестовый NLL на интервал: экспонента 0.955, Вейбулл 0.604,
+auto 0.547; с признаками Вейбулл 0.240, auto 0.198. Обучение в 3–6 раз дольше (5 семейств на ребро).
+Если auto выбрал хоть одно неэкспоненциальное ребро, прогноз — `GridForecaster`, а не точный Markov.
+
+Проверки (ноутбуки `petri_net_time_estimation*.ipynb`):
+
+* **Выбор семейства.** Синтетика, где истина — те же конкурирующие часы рёбер, на рёбрах Вейбулл k=2 и k=0.7,
+  логнормальное, экспонента, гамма, лог-логистическое; цензура — потеря наблюдения. Доля верно выбранных
+  семейств: 43% при 300 объектах, 73% при 1000, 87% при 3000. Путаются близкие формы (Вейбулл k<1 и гамма a<1,
+  экспонента и Вейбулл/гамма с формой ≈ 1); при ошибке max|S_выбр − S_ист| на ребре ≈ 0.05 против 0.01–0.04.
+* **Sepsis, 5 фолдов.** NLL на интервал: exponential 1.06 ± 0.10, weibull 0.64 ± 0.11, auto 0.57 ± 0.10;
+  с признаками 0.45 / 0.38 / 0.36. По кривой «от регистрации до выписки» Каплан–Майер (`km_sup` 0.062) и Cox
+  (0.056) лучше сетевых моделей (auto 0.147): они учатся прямо на это время.
 
 Модель ребра s → d отвечает на один вопрос: через сколько объект ушёл бы из s в d, если бы других
 выходов не было. Обучается по всем заходам в s: событие — уход в d, остальное (другой выход, цензура) —
@@ -132,9 +213,9 @@ class MyEdge(survpm.EdgeModel):
         return np.exp(-self.rate * np.outer(np.ones(1 if Z is None else len(Z)), t))
 
     def describe(self):                                # подпись ребра
-        return f"λ={self.rate:.3g}/дн"
+        return f"λ={self.rate:.3g}/day"
 
-survpm.register_edge_model("my", MyEdge)               # теперь ProcessModel(network, "my")
+survpm.register_model("my", MyEdge)                    # теперь ProcessModel(network, "my")
 ```
 
 `log_likelihood`, `sample` и `survival_at` по умолчанию считаются численно из `survival`; если есть
@@ -148,6 +229,11 @@ survpm.register_edge_model("my", MyEdge)               # теперь ProcessMod
 стандартизация по train; `clip=True` (по умолчанию) обрезает значения до диапазона train,
 `log_features` — `log1p` для скошенных признаков. Признак, которого ещё нет у объекта
 (анализ не делали), считается пропуском. История: `history_visits`, `history_elapsed_days`.
+
+Реестр один: `survpm.register_model(name, cls)`. Имя модели ребра (`"weibull"`, `"auto"`, своё)
+в `ProcessModel(network, name)` превращается в `PerEdge(name)`; `"exponential"` — в
+`ExponentialTransitionModel`, `"per_edge"` — в `PerEdge()`. Прежние `register_edge_model` и
+`register_transition_model` оставлены как синонимы.
 
 ## Генерация, применение, прогноз
 
@@ -190,7 +276,11 @@ f.survival(now, [1, 7, 30]); f.terminal_probs(now, [30]); f.hazard(now, [1, 7]);
   `MostLikelySelector`, `BestSelector(target)`, `WorstSelector(target)` (по вероятности дойти до
   `target`, дальше — по закону). Selector принимают и генератор, и прогноз. Запреты есть у любого
   правила: `SampleSelector(forbid=["Admission", ("Examination", "Treatment")])` — состояние или ребро
-  получает вес 0, остальные выходы нормируются.
+  получает вес 0, остальные выходы нормируются (`forbid_mode="renormalize"`, по умолчанию): время до
+  выхода из состояния не меняется, меняется только куда. `forbid_mode="remove"` убирает запрещённый
+  выход как конкурирующий риск: его часы не тикают, объект ждёт дольше (у экспоненты Λ уменьшается
+  на λ запрещённого ребра). Пример Sepsis (пациент из test, запрет Admission): S(30 дн) 0.006 →
+  0.013, среднее время до выписки за 30 дней 5.8 → 6.8 дня.
 * **`Censoring`** — `StudyEnd(days=...)` или `StudyEnd(date=...)` (общий конец исследования),
   `RandomLoss(mean_days)`, сумма правил `a + b`; свой — метод `times(log, rng)`.
 
@@ -285,6 +375,23 @@ survpm.register_metric("median_days", func)           # своя метрика 
 * **log**: синтетика «как test» (`metrics.simulate_like`): те же объекты стартуют в те же моменты,
   генерируются моделью, у цензурированных в test наблюдение обрывается в тот же момент.
 
+**Сравнение с внешними моделями.** Каждая группа принимает и свой объект, а не только `ProcessModel`:
+
+```python
+from survpm.metrics import (survival_curves, survival_metrics, km_curves, cox_curves, rsf_curves,
+                            net_metrics, log_metrics)
+grid = np.linspace(0, 60, 200)
+curves = {"survpm": survival_curves(model, test, grid),          # case_id, horizon, survival
+          "KM": km_curves(train, test, grid),
+          "Cox": cox_curves(train, test, ["Age", "CRP"], grid)}  # scikit-survival; rsf_curves — лес
+pd.concat([survival_metrics(c, test, train, label=k) for k, c in curves.items()])
+net_metrics(pm4py.discover_petri_net_inductive(...), test, label="Inductive Miner")   # (net, im, fm)
+log_metrics(synthetic, test, label="чужой генератор")                                  # EventLog
+```
+
+Кривые — S(t) от первого события каждой трассы теста; `survival_metrics` считает KM, log-rank и IBS
+(NLL — только у модели, `model.nll(test)`).
+
 Кросс-валидация (по умолчанию naive против censor-aware; для метрик сети ещё Inductive Miner):
 
 ```python
@@ -311,12 +418,12 @@ survpm.MatplotlibVisualizer().plot_edge_curves(model, ("A", "B"))   # P(выхо
 | Что меняется | Реализуйте | Пример |
 |---|---|---|
 | Структура процесса | `PetriBackend.discover(log) → Network` | `DirectlyFollowsBackend`, `Pm4pyBackend` |
-| Время перехода по ребру | подкласс `EdgeModel` (`fit`, `survival`, `describe`) | `ExponentialEdge`, `WeibullEdge`, …; `register_edge_model(name, cls)` |
-| Модель переходов целиком | `TransitionModel` (`fit`, `predict`, `log_likelihood`) | `PerEdge`, `ExponentialTransitionModel`; `register_transition_model(name, factory)` |
+| Время перехода по ребру | подкласс `EdgeModel` (`fit`, `survival`, `describe`) | `ExponentialEdge`, `WeibullEdge`, …, `AutoEdge` (выбор по AIC); `register_model(name, cls)` |
+| Модель переходов целиком | `TransitionModel` (`fit`, `predict`, `log_likelihood`) | `PerEdge`, `ExponentialTransitionModel`; `register_model(name, factory)` |
 | Признаки из истории | `HistoryFeatures` (`fit`, `transform`, `at_entry`) | `DefaultHistoryFeatures` |
 | Признаки к моменту «сейчас» | подкласс `StreamData` (`at`) | `DefaultStreamData` |
 | Закон шага | `predict(X) → [StepDistribution]` у модели переходов | `ExponentialStep`, `ChoiceThenTimeModel` |
-| Правило выбора перехода | подкласс `Selector` (`weights`) | `SampleSelector`, `MostLikelySelector`, `BestSelector`, `WorstSelector` |
+| Правило выбора перехода | подкласс `Selector` (`weights`) | `SampleSelector`, `MostLikelySelector`, `BestSelector`, `WorstSelector`; `forbid`, `forbid_mode` |
 | Генерация журнала | подкласс `LogGenerator` (`step`) | `ModelGenerator` |
 | Цензура | подкласс `Censoring` (`times`) | `StudyEnd`, `RandomLoss` |
 | Прогноз | подкласс `Forecaster` (`cumulative_incidence`) | `MarkovForecaster`, `GridForecaster`, `SimulationForecaster` |

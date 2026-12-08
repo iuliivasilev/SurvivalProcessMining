@@ -87,7 +87,7 @@ class StepDistribution(ABC):
 class EmptyStep(StepDistribution):
     """Выходов нет."""
     def sample_time(self, j, rng):
-        raise ValueError("Выходов нет")
+        raise ValueError("No exits")
 
     def time_cdf(self, t):
         return np.zeros((0, len(np.atleast_1d(t))))
@@ -265,18 +265,18 @@ class ChoiceThenTimeStep(StepDistribution):
             t = self._draw(self.dists[j], rng)
             if t > self.elapsed:
                 return self.dst[j], t - self.elapsed
-        raise ValueError("Не удалось разыграть время при условии elapsed")
+        raise ValueError("Could not sample a time conditional on elapsed")
 
     def sample_time(self, j, rng):
         for _ in range(100_000):
             t = self._draw(self.dists[j], rng)
             if t > self.elapsed:
                 return t - self.elapsed
-        raise ValueError("Не удалось разыграть время при условии elapsed")
+        raise ValueError("Could not sample a time conditional on elapsed")
 
     def mean_time(self, j, upper=None):
         if callable(self.dists[j]):
-            raise NotImplementedError("Среднее для callable-распределения не определено")
+            raise NotImplementedError("Mean is undefined for a callable distribution")
         d = _scipy(self.dists[j])
         if self.elapsed == 0:
             return float(d.mean())
@@ -284,7 +284,7 @@ class ChoiceThenTimeStep(StepDistribution):
 
     def time_cdf(self, t):
         if any(callable(d) for d in self.dists):
-            raise NotImplementedError("time_cdf для callable-распределения не определена")
+            raise NotImplementedError("time_cdf is undefined for a callable distribution")
         t = np.atleast_1d(np.asarray(t, float))
         rows = []
         for d in self.dists:
@@ -311,10 +311,10 @@ class SampledStep(StepDistribution):
         return self._sample(rng)
 
     def sample_time(self, j, rng):
-        raise NotImplementedError("Модель умеет только разыгрывать шаг целиком; используйте SampleSelector")
+        raise NotImplementedError("Model can only sample a whole step; use SampleSelector")
 
     def time_cdf(self, t):
-        raise NotImplementedError("Модель умеет только разыгрывать шаг; формульный прогноз недоступен")
+        raise NotImplementedError("Model can only sample a step; analytic forecasting is unavailable")
 
 
 class ChoiceThenTimeModel:

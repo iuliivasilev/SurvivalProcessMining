@@ -33,7 +33,7 @@ def _owner(name):
 def register_metric(name, func):
     """Своя метрика ``func(model, test) → число | dict | таблица metric/value`` (уровень ``custom``)."""
     if not isinstance(name, str) or not name or not callable(func):
-        raise ValueError('Нужны непустое имя и функция')
+        raise ValueError('A non-empty name and a function are required')
     if name in _CUSTOM or name in GROUPS or name in ALIASES or name == 'all' or _owner(name):
         raise ValueError(f'Metric already registered: {name}')
     _CUSTOM[name] = func
@@ -42,7 +42,7 @@ def register_metric(name, func):
 def register_group(name, group):
     """Своя группа метрик (подкласс :class:`~survpm.metrics.common.MetricGroup`) под именем ``name``."""
     if name in GROUPS or name in _CUSTOM or name == 'all':
-        raise ValueError(f'Группа уже есть: {name}')
+        raise ValueError(f'Group already registered: {name}')
     GROUPS[name] = group
 
 

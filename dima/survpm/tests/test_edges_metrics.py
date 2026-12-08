@@ -102,7 +102,7 @@ def test_process_model_with_weibull_edges(ad, weibull):
     assert table.model.str.startswith('Weibull').all() and table.rate.isna().all()
     assert table.groupby('src').p.sum().to_numpy() == pytest.approx(1., abs=1e-6)
     assert not weibull.exponential and isinstance(weibull.default_forecaster(), survpm.GridForecaster)
-    with pytest.raises(ValueError, match='экспоненциальный'):
+    with pytest.raises(ValueError, match='exponential'):
         survpm.MarkovForecaster(weibull).survival(EventLog.start(1, 'A', T0), [5.])
     start = EventLog.start(1, 'A', T0)
     grid = survpm.GridForecaster(weibull).survival(start, [5., 15., 40.]).survival.to_numpy()

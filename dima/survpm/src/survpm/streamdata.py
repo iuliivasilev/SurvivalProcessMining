@@ -37,7 +37,7 @@ def frame(X):
     """X как таблица: словарь — одна строка; ``elapsed`` по умолчанию 0."""
     X = pd.DataFrame([X]) if isinstance(X, dict) else X.copy()
     if "state" not in X:
-        raise ValueError("В X нужна колонка state")
+        raise ValueError("X needs a state column")
     if "case_id" not in X:
         X.insert(0, "case_id", range(len(X)))
     if "elapsed" not in X:
@@ -74,18 +74,26 @@ class DefaultStreamData(StreamData):
     ``history_features`` — свой построитель признаков истории (протокол
     :class:`~survpm.models.HistoryFeatures`); по умолчанию — обученный построитель модели или
     :class:`~survpm.DefaultHistoryFeatures`.
+
+    ``at`` — на какой момент брать замеры: ``"entry"`` (по умолчанию, вход в текущее состояние)
+    или ``"now"`` (последние замеры не позже «сейчас»; так обучена модель с
+    ``fit(..., time_varying=True)``, и прогноз/генерация выбирают это сами).
     """
     derived = ("history_visits", "history_elapsed_days")
 
-    def __init__(self, history_features=None):
+    def __init__(self, history_features=None, at="entry"):
+        if at not in ("entry", "now"):
+            raise ValueError('at: "entry" or "now"')
         self.history_features = history_features
+        self.at_moment = at
 
     def at(self, log, **kw):
         current = self.current(log)
         builder = self.history_features
         if builder is None or type(builder) is DefaultHistoryFeatures:
             from .features import values_at
-            X = values_at(current[["case_id"]].assign(time=current.entered), log)
+            moment = current.time if getattr(self, "at_moment", "entry") == "now" else current.entered
+            X = values_at(current[["case_id"]].assign(time=moment), log)
             X["history_visits"] = current.visits.to_numpy()
             X["history_elapsed_days"] = current.since_start.to_numpy()
         else:

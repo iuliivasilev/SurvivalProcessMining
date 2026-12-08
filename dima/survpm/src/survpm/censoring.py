@@ -66,7 +66,7 @@ class StudyEnd(Censoring):
 
     def __init__(self, days=None, date=None):
         if (days is None) == (date is None):
-            raise ValueError("StudyEnd: задайте days или date")
+            raise ValueError("StudyEnd: set days or date")
         self.days = None if days is None else float(days)
         self.date = None if date is None else pd.Timestamp(date)
         if self.date is not None and self.date.tzinfo is None:

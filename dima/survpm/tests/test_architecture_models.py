@@ -35,9 +35,9 @@ def test_registry_creates_replacement_and_rejects_duplicate_unknown():
     register_transition_model('architecture_alternative', Alternative)
     assert create_transition_model('architecture_alternative', value=7).value == 7
     assert isinstance(create_transition_model('exponential'), ExponentialTransitionModel)
-    with pytest.raises(ValueError, match='already|duplicate'):
+    with pytest.raises(ValueError, match='already registered'):
         register_transition_model('architecture_alternative', Alternative)
-    with pytest.raises(ValueError, match='Unknown|unknown'):
+    with pytest.raises(ValueError, match='Unknown'):
         create_transition_model('absent_model')
 
 

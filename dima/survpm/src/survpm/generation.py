@@ -80,13 +80,13 @@ class LogGenerator(ABC):
         пишутся в журнал замерами на момент входа в состояние.
         """
         if not isinstance(log, EventLog):
-            raise TypeError('generate(log): нужен EventLog (например, EventLog.start(n, state) или log.cut(t))')
+            raise TypeError('generate(log): an EventLog is required (e.g. EventLog.start(n, state) or log.cut(t))')
         if horizon is not None and (not np.isfinite(horizon) or horizon < 0):
-            raise ValueError('horizon должен быть конечным и неотрицательным')
+            raise ValueError('horizon must be finite and non-negative')
         if max_steps is not None and (not isinstance(max_steps, (int, np.integer)) or max_steps < 1):
-            raise ValueError('max_steps должен быть положительным')
+            raise ValueError('max_steps must be positive')
         if len(set(log.case_ids)) != len(log.case_ids):
-            raise ValueError('case_id объектов должны быть уникальны')
+            raise ValueError('case_id values must be unique')
         terminals = set(self.terminals)
         origin = log.now.to_dict()                 # «сейчас» на входе; время ведём в днях от него
         days = {c: 0. for c in origin}
@@ -112,7 +112,7 @@ class LogGenerator(ABC):
             self._record(X, now, recorded, static, new_measures, entry=step_no > 0)
             moves = pd.DataFrame(self.step(X, [rngs[c] for c in X.case_id], log=view, **kw))
             if not {'case_id', 'dst', 'dt'} <= set(moves.columns):
-                raise ValueError('step должен вернуть колонки case_id, dst, dt')
+                raise ValueError('step must return columns case_id, dst, dt')
             moves = moves.set_index('case_id').reindex(active)
             still = []
             for c, move in moves.iterrows():
@@ -123,9 +123,9 @@ class LogGenerator(ABC):
                     observation[c].update(end=now[c], event=0, reason=reason or 'dead_end')
                     continue
                 if not np.isfinite(dt) or dt < 0:
-                    raise ValueError('Генератор вернул недопустимую длительность')
+                    raise ValueError('Generator returned an invalid duration')
                 if max_steps is None and dt <= 0 and dst is not None:
-                    raise ValueError('Без max_steps время должно строго расти (unlimited steps require strictly advancing time)')
+                    raise ValueError('Unlimited steps require strictly advancing time')
                 elapsed = days[c] + dt
                 if horizon is not None and elapsed > horizon:
                     now[c] = origin[c] + horizon*DAY
@@ -198,10 +198,11 @@ class ModelGenerator(LogGenerator):
     """
     def __init__(self, model, selector=None, data=None, seed=None, **kw):
         if data is None:
-            data = DefaultStreamData(getattr(model, 'history_features', None))
+            data = DefaultStreamData(getattr(model, 'history_features', None),
+                                     at=getattr(model, 'features_at', 'entry'))
         super().__init__(data, seed, model.network.terminals, **kw)
         self.model = model
         self.selector = selector if selector is not None else SampleSelector()
 
     def step(self, X, rng, log=None, **kw):
-        return self.selector.select(X, self.model.predict(X, log=log), rng, model=self.model)
+        return self.selector.select(X, self.model.predict(X, log=log, check_features=False), rng, model=self.model)

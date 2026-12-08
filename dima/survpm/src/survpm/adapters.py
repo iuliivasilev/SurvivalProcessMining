@@ -10,7 +10,7 @@ import numpy as np
 from .log import censoring_summary
 
 CENSORED = "CENS"
-REASON_LABELS = {"lost": "потеря наблюдения", "study_end": "конец исследования"}
+REASON_LABELS = {"lost": "observation lost", "study_end": "study end"}
 FONT = "DejaVu Sans"
 PM4PY_COLUMNS = {"case_id": "case:concept:name", "activity": "concept:name", "timestamp": "time:timestamp"}
 
@@ -117,9 +117,9 @@ def replay_censored(net, initial_marking, states, reason):
     marking = initial_marking
     for name in names:
         if name not in transitions:
-            raise KeyError(f"В сети нет перехода {name}")
+            raise KeyError(f"No transition {name} in the net")
         if not semantics.is_enabled(transitions[name], net, marking):
-            raise ValueError(f"Переход {name} не разрешён в маркировке {marking}")
+            raise ValueError(f"Transition {name} is not enabled in marking {marking}")
         marking = semantics.execute(transitions[name], net, marking)
     return marking
 
@@ -127,18 +127,18 @@ def replay_censored(net, initial_marking, states, reason):
 def state_net_decorations(net, reason_labels=None):
     """Подписи для ``pm4py`` визуализатора: π выбора, p наблюд., распределение; цензура серым."""
     reason_labels = {**REASON_LABELS, **(reason_labels or {})}
-    decorations = {p: dict(label="Цензура\nCENS" if p.name == CENSORED else p.name,
+    decorations = {p: dict(label="Censored\nCENS" if p.name == CENSORED else p.name,
                            color="#dce6f1" if p.name == CENSORED else "white")
                    for p in net.places}
     for tr in net.transitions:
         reason = tr.properties.get("censor_reason")
         if reason:
-            label = f"τ: {reason_labels.get(reason, reason)}\nq наблюд.={tr.properties['observed_probability']:.3f}"
+            label = f"τ: {reason_labels.get(reason, reason)}\nq observed={tr.properties['observed_probability']:.3f}"
             decorations[tr] = dict(label=label, color="#eeeeee")
         elif tr.name != "start":
             choice = tr.properties.get("choice_probability")
-            label = f"{tr.name}\nπ выбор={choice:.3f}" if choice is not None else f"{tr.name}\nπ не оценена"
-            label += f"\np наблюд.={tr.properties['observed_probability']:.3f}"
+            label = f"{tr.name}\nπ choice={choice:.3f}" if choice is not None else f"{tr.name}\nπ not estimated"
+            label += f"\np observed={tr.properties['observed_probability']:.3f}"
             if tr.properties.get("time_distribution"):
                 label += f"\n{tr.properties['time_distribution']}"
             decorations[tr] = dict(label=label, color="white")
@@ -159,7 +159,7 @@ def draw_state_net(net, marking, final_marking, decorations=None, reason_labels=
     for place in net.places:
         if place.name == CENSORED:
             token = "●\n" if marking.get(place, 0) else ""
-            picture.node(str(id(place)), label=f"{token}Цензура\nCENS", xlabel="", shape="circle",
+            picture.node(str(id(place)), label=f"{token}Censored\nCENS", xlabel="", shape="circle",
                          fixedsize="false", width="1.1", height="1.1", fontname=FONT, fontsize="12")
     return picture
 

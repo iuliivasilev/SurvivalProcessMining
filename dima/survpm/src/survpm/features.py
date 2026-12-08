@@ -84,7 +84,7 @@ def from_frame(raw, case_id, activity, timestamp, static=None, dynamic=None, mea
     static, dynamic = list(static or []), list(dynamic or [])
     missing = set(static + dynamic) - set(raw.columns)
     if missing:
-        raise KeyError(f"Нет колонок {sorted(missing)}; в журнале есть: {list(raw.columns)}")
+        raise KeyError(f"Missing columns {sorted(missing)}; the log has: {list(raw.columns)}")
 
     cases = pd.DataFrame(index=pd.Index(raw["case_id"].unique(), name="case_id"))
     for column in static:

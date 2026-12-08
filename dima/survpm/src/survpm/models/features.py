@@ -57,7 +57,7 @@ class DefaultHistoryFeatures:
         keys = pd.DataFrame({'case_id': intervals.case_id.to_numpy(), '_pos': pos})
         rows = keys.merge(ev, on=['case_id', '_pos'], how='left', validate='many_to_one')
         if rows.timestamp.isna().any():
-            raise ValueError('Интервалы не согласованы с событиями журнала')
+            raise ValueError('Intervals do not match the log events')
         rows.index = intervals.index
         points = rows[['case_id']].assign(time=rows.timestamp)
         X = values_at(points, log)
@@ -69,7 +69,7 @@ class DefaultHistoryFeatures:
         events = log.events.loc[(log.events.case_id == case_id) & (log.events.timestamp <= cutoff)]
         events = events.sort_values('timestamp', kind='stable')
         if events.empty:
-            raise ValueError('Нет состояния объекта на момент as_of')
+            raise ValueError('No case state at as_of')
         state, entered = events.iloc[-1][['activity', 'timestamp']]
         # Признаки фиксируются на входе, поздние замеры не меняют уже идущее ожидание.
         X = values_at(pd.DataFrame({'case_id': [case_id], 'time': [entered]}), log).iloc[0].to_dict()

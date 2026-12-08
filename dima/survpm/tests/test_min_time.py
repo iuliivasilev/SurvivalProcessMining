@@ -116,13 +116,13 @@ def test_zero_event_edge_and_invalid_feature_alignment():
     assert model.transition_parameters('A')['E'] == 0.
     rng = np.random.default_rng(1)
     assert all(model.next_transition('A', {}, [], rng)[0] != 'E' for _ in range(100))
-    with pytest.raises(ValueError, match='Индекс'):
+    with pytest.raises(ValueError, match='index'):
         model.fit(iv, net, pd.DataFrame({'x':[1,2,3]}, index=[4,5,6]))
 
 
 def test_rates_only_for_exponential_edges():
     model = survpm.PerEdge('weibull').fit(intervals(), graph())
-    with pytest.raises(NotImplementedError, match='экспоненциальн'):
+    with pytest.raises(NotImplementedError, match='exponential'):
         model.transition_parameters('A')
 
 
@@ -149,7 +149,7 @@ def test_forecast_unchanged_when_future_real_measurements_are_changed():
 def test_transition_model_rejects_censored_unknown_source():
     model = survpm.ExponentialTransitionModel({('A','D'):1.})
     iv = pd.DataFrame(dict(src=['Z'],dst=[None],duration=[2.],observed=[False]))
-    with pytest.raises(ValueError,match='состояни'):
+    with pytest.raises(ValueError,match='state'):
         model.log_likelihood(iv)
 
 

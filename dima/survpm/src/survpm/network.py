@@ -16,9 +16,9 @@ class Network:
         table = table.drop_duplicates().reset_index(drop=True)
         vertices = set(table.src) | set(table.dst) | set(starts) | set(terminals)
         if not starts or not terminals or not set(starts) <= vertices or table.isna().any().any():
-            raise ValueError('Задайте допустимые начальные и конечные состояния')
+            raise ValueError('Set valid start and terminal states')
         if table.src.isin(terminals).any():
-            raise ValueError('Конечные состояния не имеют исходящих переходов')
+            raise ValueError('Terminal states must have no outgoing transitions')
         return cls(table, list(starts), list(terminals))
 
     @classmethod

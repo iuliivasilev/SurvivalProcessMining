@@ -26,7 +26,7 @@ def process_bounds(log=None, starts=None, terminals=None):
     starts = _as_list(starts if starts is not None else rules.get("starts", rules.get("start")))
     terminals = _as_list(terminals if terminals is not None else rules.get("terminals", rules.get("terminal")))
     if not starts or not terminals:
-        raise ValueError("Задайте starts/terminals или передайте журнал после log.prepare(rules)")
+        raise ValueError("Set starts/terminals or pass a log after log.prepare(rules)")
     return starts, terminals
 
 
@@ -92,6 +92,66 @@ class EventLog:
         return EventLog(events, self.cases.loc[self.cases.index.isin(ids)].copy(),
                         self.measurements.loc[self.measurements.case_id.isin(ids)].copy(),
                         self.last_seen.loc[self.last_seen.index.isin(ids)].copy(), obs, rules)
+
+    def check(self, rules=None):
+        """Проверка журнала перед обучением: таблица ``issue, n, share, examples, hint``.
+
+        ``rules`` — правила ``prepare`` (по умолчанию ``self.rules``); без них проверяются только
+        сами таблицы. Пустая таблица — проблем не найдено. Журнал не меняется.
+        """
+        rules = rules if rules is not None else self.rules
+        ev = self.events
+        cases = ev.case_id.drop_duplicates()
+        n_cases = max(len(cases), 1)
+        rows = []
+
+        def add(issue, ids, hint, n=None):
+            ids = pd.Series(ids).drop_duplicates()
+            count = len(ids) if n is None else n
+            if count:
+                rows.append(dict(issue=issue, n=int(count), share=len(ids) / n_cases,
+                                 examples=", ".join(map(str, ids.head(3))), hint=hint))
+
+        add("missing_timestamp", ev.loc[ev.timestamp.isna(), "case_id"], "events without timestamp: drop or fill them")
+        add("missing_activity", ev.loc[ev.activity.isna(), "case_id"], "events without activity")
+        dup = ev.duplicated(["case_id", "activity", "timestamp"], keep="first")
+        add("duplicate_event", ev.loc[dup, "case_id"], "same (case, activity, timestamp): merged into one visit with repeats=\"simultaneous\"",
+            n=int(dup.sum()))
+        if rules:
+            start = rules.get("starts", rules.get("start"))
+            terminal = rules.get("terminals", rules.get("terminal"))
+            start = [start] if isinstance(start, str) else list(start or [])
+            terminal = [terminal] if isinstance(terminal, str) else list(terminal or [])
+            has_start = ev.loc[ev.activity.isin(start), "case_id"].unique()
+            add("no_start", cases[~cases.isin(has_start)], f"no event from starts={start}: trace will be dropped")
+            ordered = ev.dropna(subset=["timestamp"]).sort_values(["case_id", "timestamp"], kind="stable")
+            hit = ordered.activity.isin(terminal).groupby(ordered.case_id).cumsum()
+            after = ordered.loc[(hit > 0) & ~(ordered.activity.isin(terminal) & (hit == 1))]
+            add("after_terminal", after.case_id, "events after a terminal: will be cut off", n=len(after))
+            obs = self.observation.set_index("case_id")
+            reached = set(ordered.loc[ordered.activity.isin(terminal), "case_id"])
+            done_no_terminal = obs.index[(obs.event == 1) & ~obs.index.isin(reached)]
+            add("completed_without_terminal", done_no_terminal,
+                "observation has event=1 but no terminal: prepare will fail")
+            try:
+                iv = self.prepare(rules).intervals()
+            except ValueError:
+                iv = None
+            if iv is not None and len(iv):
+                minimum = rules.get("min_duration", 1 / 1440)
+                tiny = iv.loc[iv.observed & (iv.duration <= minimum)]
+                add("zero_duration", tiny.case_id, f"transitions at the same moment: duration replaced by {minimum:.4g} days",
+                    n=len(tiny))
+                censored = iv.loc[~iv.observed]
+                short = censored.loc[censored.duration <= 1 / 24]
+                if len(censored):
+                    rows_before = len(rows)
+                    add("censoring_at_last_event", short.case_id,
+                        "censored almost at the last event (< 1 h): no end of observation; "
+                        "set observation.end (export date), otherwise censoring barely affects estimates")
+                    if len(rows) > rows_before:
+                        rows[-1]["share"] = len(short) / len(censored)
+        return pd.DataFrame(rows, columns=["issue", "n", "share", "examples", "hint"])
 
     def intervals(self):
         """Intervals with the prepared rules and explicit observation end."""
@@ -167,7 +227,7 @@ class EventLog:
     def folds(self, k=5, seed=2026):
         """``k`` пар ``(train, test)`` по целым объектам; доля цензурированных объектов в фолдах одинакова."""
         if k < 2:
-            raise ValueError("k должно быть не меньше 2")
+            raise ValueError("k must be at least 2")
         rng = np.random.default_rng(seed)
         fold_of = {}
         offset = 0
@@ -226,7 +286,7 @@ class EventLog:
         if isinstance(t, pd.Series):
             cutoff = pd.to_datetime(t, utc=True).reindex(ids)
             if cutoff.isna().any():
-                raise ValueError("cut: для каждого объекта журнала нужна дата")
+                raise ValueError("cut: a date is required for every case in the log")
         else:
             cutoff = pd.Series(pd.to_datetime(t, utc=True), index=ids)
         cutoff.index.name = "case_id"

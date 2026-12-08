@@ -29,10 +29,10 @@ def state_graph(intervals, start, terminal, title=None, reason_labels=None):
                    style="filled", fillcolor="#cde2fb" if state == start else "white")
     summary = censoring_summary(intervals).set_index("src")
     for (src, dst), count in completed.groupby(["src", "dst"]).size().items():
-        graph.edge(src, dst, label=f"p наблюд.={count / summary.loc[src, 'n_visits']:.1%}")
+        graph.edge(src, dst, label=f"p observed={count / summary.loc[src, 'n_visits']:.1%}")
     reasons = [c[2:] for c in summary.columns if c.startswith("q_") and c != "q_censored"]
     if reasons:
-        graph.node(CENSORED, label="Цензура\nCENS", shape="doublecircle", style="filled", fillcolor="#dce6f1")
+        graph.node(CENSORED, label="Censored\nCENS", shape="doublecircle", style="filled", fillcolor="#dce6f1")
     for src, row in summary.iterrows():
         if row.q_censored > 0:
             label = f"q={row.q_censored:.1%}"
@@ -51,7 +51,7 @@ def _step(model, state, X=None):
     """Закон шага из ``state`` при признаках ``X`` (словарь) или для «среднего» объекта."""
     if X is None and hasattr(model, '_baseline'):
         return model._baseline(state)
-    return model.predict(dict(X or {}, state=state, elapsed=0.))[0]
+    return model.predict(dict(X or {}, state=state, elapsed=0.), check_features=False)[0]
 
 
 class Visualizer(Protocol):
@@ -103,7 +103,7 @@ class MatplotlibVisualizer:
         if ax is None:
             _, ax = plt.subplots()
         ax.plot(times, values, label=f'{src}→{dst}')
-        ax.set(xlabel='Дни', ylabel='P(выход по ребру, T ≤ t)', ylim=(0, 1))
+        ax.set(xlabel='Days', ylabel='P(exit via edge, T ≤ t)', ylim=(0, 1))
         return ax
 
     def plot_network(self, network, **kwargs):
@@ -199,7 +199,7 @@ class GraphvizVisualizer:
                 rows = table.loc[state]
                 rows = rows.loc[rows.p > 0]
                 if len(rows):
-                    label += f"\n{(rows.p * rows.mean_days).sum() / rows.p.sum():.2g} дн."
+                    label += f"\n{(rows.p * rows.mean_days).sum() / rows.p.sum():.2g} d"
             graph.node(state, label=label, shape="doublecircle" if state in network.terminals else "circle",
                        style="filled", fillcolor="#cde2fb" if state in network.starts else "white")
         for src, dst in network.edges[["src", "dst"]].itertuples(index=False, name=None):

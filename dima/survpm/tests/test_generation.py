@@ -81,7 +81,7 @@ def test_dead_end_lost_invalid_and_duplicates():
     class Bad(Coin):
         def step(self, X, rng, **kw):
             return pd.DataFrame(dict(case_id=X.case_id, dst='Done', dt=-1.))
-    with pytest.raises(ValueError, match='длительность'):
+    with pytest.raises(ValueError, match='duration'):
         Bad().generate(EventLog.start(1, 'Start', T0))
     with pytest.raises(ValueError, match='max_steps'):
         Coin().generate(EventLog.start(1, 'Start', T0), max_steps=0)

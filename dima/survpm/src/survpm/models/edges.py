@@ -26,11 +26,12 @@
 from abc import ABC, abstractmethod
 
 import numpy as np
+import pandas as pd
 from scipy import stats
 from scipy.optimize import brentq, minimize
 
 __all__ = ["EdgeModel", "ExponentialEdge", "ParametricEdge", "WeibullEdge", "LognormalEdge",
-           "GammaEdge", "LogLogisticEdge", "edge_model", "register_edge_model", "n_rows"]
+           "GammaEdge", "LogLogisticEdge", "AutoEdge", "edge_model", "register_edge_model", "register_model", "n_params", "n_rows"]
 
 
 def n_rows(Z):
@@ -127,9 +128,9 @@ class ExponentialEdge(EdgeModel):
 
     def __init__(self, l2=1., rate=None):
         if l2 < 0:
-            raise ValueError("l2 должен быть неотрицательным")
+            raise ValueError("l2 must be non-negative")
         if rate is not None and (not np.isfinite(rate) or rate < 0):
-            raise ValueError("Интенсивности должны быть конечными и неотрицательными")
+            raise ValueError("Rates must be finite and non-negative")
         self.l2 = l2
         self.base, self.coef = (None if rate is None else float(rate)), np.zeros(0)
 
@@ -151,7 +152,7 @@ class ExponentialEdge(EdgeModel):
             fit = minimize(objective, np.r_[np.log(rate), coef], jac=True, method="L-BFGS-B",
                            bounds=[(-30., 30.)] * (len(coef) + 1))
             if not fit.success:
-                raise ValueError(f"Не удалось оценить интенсивность: {fit.message}")
+                raise ValueError(f"Failed to estimate the rate: {fit.message}")
             rate, coef = float(np.exp(fit.x[0])), fit.x[1:]
         self.base, self.coef = float(rate), coef
         return self
@@ -160,7 +161,7 @@ class ExponentialEdge(EdgeModel):
         """λ(z) для каждой строки Z."""
         Z = _design(Z)
         if self.base is None:
-            raise ValueError("Модель ребра не обучена")
+            raise ValueError("Edge model is not fitted")
         if Z.shape[1] == 0 or not len(self.coef):
             return np.full(len(Z), self.base)
         return self.base * np.exp(np.clip(Z @ self.coef, -60, 60))
@@ -184,8 +185,8 @@ class ExponentialEdge(EdgeModel):
         return float(rng.exponential(1 / lam)) if lam > 0 else np.inf
 
     def describe(self):
-        text = f"Exp λ={self.base:.3g}/дн" if self.base is not None else "Exp (не обучена)"
-        return text + (" + признаки" if np.any(self.coef) else "")
+        text = f"Exp λ={self.base:.3g}/day" if self.base is not None else "Exp (not fitted)"
+        return text + (" + features" if np.any(self.coef) else "")
 
 
 # --- параметрические AFT -------------------------------------------------------------------
@@ -203,7 +204,7 @@ class ParametricEdge(EdgeModel):
     def __init__(self, family=None, l2=1.):
         family = family or self.family
         if family not in self.FAMILIES:
-            raise ValueError(f"family: одно из {sorted(self.FAMILIES)}, получено {family!r}")
+            raise ValueError(f"family: one of {sorted(self.FAMILIES)}, got {family!r}")
         self.family, self.l2 = family, l2
         self.dist, self.shape_name = self.FAMILIES[family]
         self.shape, self.intercept, self.coef, self.never = None, None, np.zeros(0), False
@@ -237,7 +238,7 @@ class ParametricEdge(EdgeModel):
             if not fit.success:
                 fit = minimize(nll, fit.x, method="Nelder-Mead", options=dict(maxiter=4000, xatol=1e-8, fatol=1e-8))
         if not np.isfinite(fit.fun) or fit.fun >= 1e300:
-            raise ValueError(f"Не удалось оценить {self.family}: {fit.message}")
+            raise ValueError(f"Failed to fit {self.family}: {fit.message}")
         fit.x[0] = np.clip(fit.x[0], -5, 5)
         self.shape, self.intercept, self.coef = float(np.exp(fit.x[0])), float(fit.x[1]), fit.x[2:]
         return self
@@ -273,12 +274,12 @@ class ParametricEdge(EdgeModel):
 
     def describe(self):
         if self.shape is None:
-            return f"{self.family} (не обучена)"
+            return f"{self.family} (not fitted)"
         if self.never:
-            return f"{self.family}: переходов не было"
+            return f"{self.family}: no transitions"
         median = float(self.dist.median(self.shape, scale=np.exp(self.intercept)))
-        return (f"{self.family.capitalize()} {self.shape_name}={self.shape:.2f}, медиана {median:.3g} дн"
-                + (" + признаки" if np.any(self.coef) else ""))
+        return (f"{self.family.capitalize()} {self.shape_name}={self.shape:.2f}, median {median:.3g} days"
+                + (" + features" if np.any(self.coef) else ""))
 
 
 class WeibullEdge(ParametricEdge):
@@ -299,17 +300,141 @@ class LogLogisticEdge(ParametricEdge):
     family = "loglogistic"
 
 
+# --- автоматический выбор семейства --------------------------------------------------------
+
+def n_params(model):
+    """Число оцениваемых параметров обученной модели ребра (для AIC/BIC).
+
+    Своя модель может задать атрибут ``n_params``; иначе: экспонента — λ₀ + β,
+    параметрическое семейство — форма + масштаб + β.
+    """
+    own = getattr(model, "n_params", None)
+    if own is not None:
+        return int(own)
+    k = len(np.atleast_1d(getattr(model, "coef", np.zeros(0))))
+    return (1 if model.exponential else 2) + k
+
+
+class AutoEdge(EdgeModel):
+    """Своё семейство на каждом ребре: обучает все ``candidates`` и берёт лучшее по AIC (или BIC).
+
+    ``candidates`` — имена, классы или объекты моделей ребра (по умолчанию все готовые
+    семейства). AIC = 2k − 2 log L, BIC = k log n − 2 log L, где log L — правдоподобие с цензурой
+    на обучающих данных ребра, k — число параметров (:func:`n_params`), n — число заходов в
+    состояние. При равенстве выигрывает кандидат, стоящий раньше в списке (по умолчанию
+    экспонента: у ребра без переходов log L = 0 у всех семейств). Кандидат, который не удалось
+    обучить, пропускается.
+
+    После ``fit``: :attr:`best` — выбранная обученная модель (все методы делегируются ей),
+    :attr:`table` — сравнение кандидатов (``family, k, loglik, aic, bic, chosen``).
+    В :class:`~survpm.PerEdge` в ``edges[(s, d)]`` кладётся сама выбранная модель, а таблицы
+    всех рёбер собираются в ``PerEdge.selection``.
+    """
+    DEFAULT = ("exponential", "weibull", "lognormal", "gamma", "loglogistic")
+
+    def __init__(self, candidates=DEFAULT, criterion="aic", l2=1.):
+        if criterion not in ("aic", "bic"):
+            raise ValueError('criterion: "aic" or "bic"')
+        candidates = [candidates] if isinstance(candidates, (str, EdgeModel)) else list(candidates)
+        if not candidates:
+            raise ValueError("At least one candidate is required")
+        self.candidates, self.criterion, self.l2 = candidates, criterion, l2
+        self.best, self.table = None, None
+
+    def _candidate(self, spec):
+        from copy import deepcopy
+        if isinstance(spec, EdgeModel):
+            return deepcopy(spec)
+        if isinstance(spec, str) and spec in _EDGE_MODELS and _EDGE_MODELS[spec] is not AutoEdge:
+            factory = _EDGE_MODELS[spec]
+            if isinstance(factory, type) and issubclass(factory, (ExponentialEdge, ParametricEdge)):
+                return factory(l2=self.l2)
+        return edge_model(spec)
+
+    @staticmethod
+    def _name(spec, model):
+        if isinstance(spec, str):
+            return spec
+        return getattr(model, "family", None) or type(model).__name__
+
+    def fit(self, durations, events, Z=None, **kw):
+        t, d = np.asarray(durations, float), np.asarray(events, float)
+        rows, fitted = [], []
+        for spec in self.candidates:
+            model = self._candidate(spec)
+            name = self._name(spec, model)
+            try:
+                with np.errstate(all="ignore"):
+                    model = model.fit(t, d, Z, **kw)
+                    loglik = float(model.log_likelihood(t, d, Z))
+            except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+                continue
+            if not np.isfinite(loglik):
+                continue
+            k = n_params(model)
+            rows.append(dict(family=name, k=k, loglik=loglik, aic=2 * k - 2 * loglik,
+                             bic=k * np.log(max(len(t), 1)) - 2 * loglik))
+            fitted.append(model)
+        if not rows:
+            raise ValueError("AutoEdge: no candidate could be fitted")
+        table = pd.DataFrame(rows)
+        j = int(np.argmin(table[self.criterion].to_numpy()))     # первый минимум: порядок кандидатов
+        table["chosen"] = np.arange(len(table)) == j
+        self.best, self.table = fitted[j], table
+        return self
+
+    def _fitted(self):
+        if self.best is None:
+            raise ValueError("AutoEdge is not fitted")
+        return self.best
+
+    @property
+    def exponential(self):
+        return self.best is not None and bool(self.best.exponential)
+
+    def survival(self, t, Z=None, **kw):
+        return self._fitted().survival(t, Z, **kw)
+
+    def survival_at(self, t, Z=None):
+        return self._fitted().survival_at(t, Z)
+
+    def log_likelihood(self, durations, events, Z=None):
+        return self._fitted().log_likelihood(durations, events, Z)
+
+    def sample(self, rng, Z=None, elapsed=0.):
+        return self._fitted().sample(rng, Z, elapsed)
+
+    def describe(self):
+        return "auto (not fitted)" if self.best is None else self.best.describe()
+
+    def __getattr__(self, name):
+        # rate, base, coef, shape, ... — у выбранной модели
+        if name.startswith("__") or name in ("best", "table", "candidates", "criterion", "l2"):
+            raise AttributeError(name)
+        best = self.__dict__.get("best")
+        if best is None:
+            raise AttributeError(name)
+        return getattr(best, name)
+
+
 # --- реестр: модель ребра по имени ----------------------------------------------------------
 
 _EDGE_MODELS = {"exponential": ExponentialEdge, "weibull": WeibullEdge, "lognormal": LognormalEdge,
-                "gamma": GammaEdge, "loglogistic": LogLogisticEdge}
+                "gamma": GammaEdge, "loglogistic": LogLogisticEdge, "auto": AutoEdge}
 
 
-def register_edge_model(name, factory):
-    """Своя модель ребра по имени: ``PerEdge("имя")``. Имя не должно быть занято."""
-    if name in _EDGE_MODELS:
-        raise ValueError(f"Модель ребра уже зарегистрирована: {name}")
+def register_model(name, factory):
+    """Единый реестр моделей по имени: ``ProcessModel(transitions="имя")``.
+
+    ``factory`` — класс модели ребра (:class:`EdgeModel`: тогда она ставится на все рёбра через
+    :class:`~survpm.PerEdge`) или фабрика модели переходов целиком (объект с ``fit/predict/
+    log_likelihood``). Имя не должно быть занято."""
+    if name in _EDGE_MODELS or name in ("per_edge",):
+        raise ValueError(f"Model already registered: {name}")
     _EDGE_MODELS[name] = factory
+
+
+register_edge_model = register_model
 
 
 def edge_model(spec, **kw):
@@ -318,9 +443,12 @@ def edge_model(spec, **kw):
         return spec
     if isinstance(spec, str):
         try:
-            return _EDGE_MODELS[spec](**kw)
+            model = _EDGE_MODELS[spec](**kw)
         except KeyError:
-            raise ValueError(f"Неизвестная модель ребра {spec!r}; есть {sorted(_EDGE_MODELS)}") from None
+            raise ValueError(f"Unknown edge model {spec!r}; available {sorted(_EDGE_MODELS)}") from None
+        if not isinstance(model, EdgeModel):
+            raise TypeError(f"{spec!r} is a whole transition model, not an edge model")
+        return model
     if isinstance(spec, type) and issubclass(spec, EdgeModel):
         return spec(**kw)
-    raise TypeError(f"Модель ребра: имя, класс EdgeModel или объект, получено {type(spec).__name__}")
+    raise TypeError(f"Edge model: a name, an EdgeModel class or instance, got {type(spec).__name__}")

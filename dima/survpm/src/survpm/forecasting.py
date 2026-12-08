@@ -43,7 +43,7 @@ INCIDENCE_COLUMNS = ['horizon', 'outcome', 'cdf']
 def _times(times):
     times = np.asarray(times, float)
     if times.ndim != 1 or not len(times) or not np.isfinite(times).all() or (times < 0).any():
-        raise ValueError('Задайте неотрицательные конечные горизонты')
+        raise ValueError('Horizons must be finite and non-negative')
     return times
 
 
@@ -66,13 +66,14 @@ class Forecaster(ABC):
         if terminals is None and model is not None:
             terminals = model.network.terminals
         if terminals is None:
-            raise ValueError('Задайте terminals или model')
+            raise ValueError('Set terminals or model')
         self.terminals = list([terminals] if isinstance(terminals, str) else terminals)
         if not self.terminals:
-            raise ValueError('Нужен хотя бы один терминал')
+            raise ValueError('At least one terminal is required')
         self.model = model
         self.selector = selector if selector is not None else SampleSelector()
-        self.data = data if data is not None else DefaultStreamData(getattr(model, 'history_features', None))
+        self.data = data if data is not None else DefaultStreamData(getattr(model, 'history_features', None),
+                                                                    at=getattr(model, 'features_at', 'entry'))
 
     # --- обязательно: математика --------------------------------------------------------------
     @abstractmethod
@@ -107,22 +108,22 @@ class Forecaster(ABC):
                          .assign(case_id=X.case_id.iloc[i]) for i in range(len(X))]
                 table = pd.concat(parts, ignore_index=True)
         if set(INCIDENCE_COLUMNS) - set(table.columns):
-            raise ValueError(f'cumulative_incidence должен вернуть колонки {INCIDENCE_COLUMNS}')
+            raise ValueError(f'cumulative_incidence must return columns {INCIDENCE_COLUMNS}')
         out = []
         for cid in X.case_id:
             part = table.loc[table.case_id == cid]
             cdf = (part.pivot_table(index='horizon', columns='outcome', values='cdf', aggfunc='first')
                    .reindex(index=grid, columns=self.terminals))
             if cdf.isna().any().any():
-                raise ValueError('cumulative_incidence должен дать cdf для каждого horizon и каждого терминала')
+                raise ValueError('cumulative_incidence must give cdf for every horizon and every terminal')
             values = cdf.to_numpy(float)
             eps = 1e-9
             if (values < -eps).any() or (values > 1 + eps).any():
-                raise ValueError('F_k(t) вне [0, 1]')
+                raise ValueError('F_k(t) outside [0, 1]')
             if (np.diff(values, axis=0) < -eps).any():
-                raise ValueError('F_k(t) убывает по t')
+                raise ValueError('F_k(t) decreases in t')
             if (values.sum(axis=1) > 1 + eps).any():
-                raise ValueError('Сумма F_k(t) по исходам больше 1')
+                raise ValueError('Sum of F_k(t) over outcomes exceeds 1')
             index = pd.MultiIndex.from_product([times, self.terminals], names=['horizon', 'outcome'])
             part = part.drop(columns='case_id').drop_duplicates(['horizon', 'outcome']) \
                 .set_index(['horizon', 'outcome']).reindex(index).reset_index()
@@ -198,7 +199,7 @@ def state_steps(model, selector, row, states):
     X = pd.DataFrame([dict(features_of(row), case_id=s, state=s, elapsed=0.) for s in states])
     if not len(X):
         return [], []
-    steps = model.predict(X)
+    steps = selector.transform(X, model.predict(X, check_features=False))
     return steps, selector.weight_matrix(X, steps, model=model)
 
 
@@ -221,7 +222,7 @@ class MarkovForecaster(Forecaster):
         """``(состояния, Q)`` при признаках строки ``row``."""
         states = list(self.model.network.states)
         if row['state'] not in states:
-            raise ValueError(f"Состояния {row['state']!r} нет в сети модели")
+            raise ValueError(f"State {row['state']!r} is not in the model network")
         index = {s: i for i, s in enumerate(states)}
         inner = [s for s in states if s not in self.terminals]
         Q = np.zeros((len(states), len(states)))
@@ -229,10 +230,10 @@ class MarkovForecaster(Forecaster):
             if step.empty:
                 continue
             if step.rates is None:
-                raise ValueError('MarkovForecaster нужен экспоненциальный закон шага; '
-                                 'для других — GridForecaster или SimulationForecaster')
+                raise ValueError('MarkovForecaster needs an exponential step law; '
+                                 'otherwise use GridForecaster or SimulationForecaster')
             if not np.isfinite(step.rates).all() or (step.rates < 0).any():
-                raise ValueError('MarkovForecaster нужны конечные неотрицательные интенсивности')
+                raise ValueError('MarkovForecaster needs finite non-negative rates')
             for d, weight in zip(step.dst, w):
                 if d != s:          # петля s → s не меняет состояние (нет памяти): в Q её нет
                     Q[index[s], index[d]] += step.total * weight
@@ -339,7 +340,7 @@ class GridForecaster(Forecaster):
             F[n] = np.linalg.solve(A, rhs)
         # первое ожидание — из самой строки (с её elapsed)
         start_x = pd.DataFrame([row])
-        start_step = self.model.predict(start_x)
+        start_step = self.selector.transform(start_x, self.model.predict(start_x, check_features=False))
         start_w = self.selector.weight_matrix(start_x, start_step, model=self.model)
         P0, B0 = self._masses(start_step, start_w, grid, columns)
         Pa0, Pb0 = (P0 * (1 - B0))[:, 0, :I], (P0 * B0)[:, 0, :I]
@@ -362,7 +363,7 @@ class SimulationForecaster(Forecaster):
     """
     def __init__(self, model, n_paths=1000, seed=None, selector=None, data=None, **kw):
         if n_paths < 1:
-            raise ValueError('n_paths должен быть положительным')
+            raise ValueError('n_paths must be positive')
         super().__init__(model, selector, data, **kw)
         self.n_paths, self.seed = n_paths, seed
         self._cache = {}
@@ -375,7 +376,7 @@ class SimulationForecaster(Forecaster):
     def paths(self, case_id, log, horizon):
         """``(duration, outcome)`` путей объекта: дни от «сейчас» до конца пути и терминал (или None)."""
         if log is None:
-            raise ValueError('SimulationForecaster: передайте журнал (log.cut(t)), а не только X')
+            raise ValueError('SimulationForecaster: pass a log (log.cut(t)), not only X')
         key = (case_id, float(horizon), id(log))
         if key in self._cache:
             return self._cache[key]

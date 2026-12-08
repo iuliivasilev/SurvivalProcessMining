@@ -8,7 +8,7 @@ import pandas as pd
 
 from .eventlog import EventLog
 from .log import prepare, intervals
-from .models.edges import EdgeModel
+from .models.edges import EdgeModel, ParametricEdge
 from .models.transitions import ExponentialTransitionModel, PerEdge
 from .models.features import DefaultHistoryFeatures
 
@@ -26,7 +26,7 @@ def entry_features(log, events, iv, builder, columns):
         if X is not None:
             unknown = [c for c in columns if c not in X.columns]
             if unknown:
-                raise KeyError(f'Нет признаков в журнале: {unknown}')
+                raise KeyError(f'Features not in the log: {unknown}')
             return X[columns]
     # Один timestamp может соответствовать нескольким упорядоченным входам.
     groups = {case: group for case, group in events.groupby('case_id', sort=False)}
@@ -43,6 +43,32 @@ def entry_features(log, events, iv, builder, columns):
                         pd.Series({row.case_id: row.enter}))
         rows.append(builder.transform(view, row.case_id, row.enter)['X'])
     return pd.DataFrame(rows, index=iv.index)[columns]
+
+
+def time_varying_pieces(log, iv, X):
+    """Интервалы, разрезанные в моменты замеров (:func:`survpm.features.split`), и признаки кусков.
+
+    Кусок ``(t0, t1]`` несёт замеры на свой начальный момент; статические признаки и признаки
+    истории — как на входе в состояние. Только последний кусок наблюдаемого интервала —
+    событие, остальные — цензура. Колонка ``interval`` — индекс исходного интервала.
+    """
+    from .features import split
+    dynamic = list(log.dynamic)
+    pieces = split(iv, log, dynamic or None)
+    if X is None:
+        X_pieces = None
+    else:
+        X_pieces = X.loc[pieces.interval].reset_index(drop=True)
+        for column in X_pieces.columns:
+            base = column.rsplit('_', 1)[0] if column.endswith(('_age', '_n')) else column
+            if base in dynamic and column in pieces.columns:
+                X_pieces[column] = pieces[column].to_numpy()
+    min_duration = (log.rules or {}).get('min_duration', 1 / 1440)
+    frame = pd.DataFrame(dict(case_id=pieces.case_id, src=pieces.src, dst=pieces.dst,
+                              duration=(pieces.t1 - pieces.t0).astype(float).clip(lower=min_duration),
+                              observed=pieces.observed.astype(bool), reason=pieces.reason,
+                              enter=pieces.start, interval=pieces.interval))
+    return frame, X_pieces
 
 
 def _defined_in(cls, name):
@@ -62,7 +88,12 @@ def _transitions(spec):
     объект :class:`~survpm.EdgeModel` (тогда — :class:`~survpm.PerEdge` с этой моделью на всех рёбрах)."""
     if spec is None or spec == 'exponential':
         return ExponentialTransitionModel()
-    if isinstance(spec, (str, EdgeModel)) or (isinstance(spec, type) and issubclass(spec, EdgeModel)):
+    if isinstance(spec, str):
+        from .models.transitions import create_transition_model
+        return create_transition_model(spec)
+    if isinstance(spec, EdgeModel) or (isinstance(spec, type) and issubclass(spec, EdgeModel)):
+        if spec is ParametricEdge:
+            raise TypeError('ParametricEdge needs a family: ParametricEdge("weibull") or WeibullEdge')
         return PerEdge(spec)
     return spec
 
@@ -84,15 +115,18 @@ class ProcessModel:
         self.transitions = _transitions(transitions)
         self.history_features = history_features if history_features is not None else DefaultHistoryFeatures()
 
-    def fit(self, log, features=None, use_censoring=True):
+    def fit(self, log, features=None, use_censoring=True, time_varying=False):
         """Обучение по журналу (``EventLog`` после ``prepare`` или таблица ``case_id, activity, timestamp``).
 
         ``features`` — признаки на входе в состояние (колонки журнала и истории);
-        ``use_censoring=False`` — наивная оценка только по завершённым ожиданиям.
+        ``use_censoring=False`` — наивная оценка только по завершённым ожиданиям;
+        ``time_varying=True`` — замеры меняются и внутри пребывания в состоянии: интервал режется
+        в моменты замеров, у каждого куска свои признаки (только экспоненциальные рёбра; прогноз
+        и генерация тогда берут последние замеры на «сейчас»).
         """
         if self.network is None:
             if not isinstance(log, EventLog):
-                raise ValueError('Без сети передайте EventLog после prepare(rules): сеть строится по нему')
+                raise ValueError('Without a network pass an EventLog after prepare(rules): the network is discovered from it')
             from .discovery import discover
             self = copy(self)
             self.network = discover(log)
@@ -111,22 +145,66 @@ class ProcessModel:
         X = None
         if features:
             if not isinstance(log, EventLog):
-                raise ValueError('Для признаков передайте EventLog')
+                raise ValueError('Features require an EventLog')
             X = entry_features(train_log, events, iv, builder, features)
+        if time_varying and not features:
+            raise ValueError('time_varying=True requires features: pass features=[...]')
         if not use_censoring:
             iv = iv.loc[iv.observed]
             X = X.loc[iv.index] if X is not None else None
         result = copy(self)
         result.train_log = deepcopy(train_log)
+        result.rules = dict(train_log.rules or {})
         result.training_intervals = iv.copy()
         result.feature_columns = list(features or [])
+        result.time_varying = bool(time_varying)
+        result.features_at = 'now' if time_varying else 'entry'
         result.history_features = builder
-        result.transitions = self.transitions.fit(iv, self.network, X)
+        data, X_fit = (time_varying_pieces(train_log, iv, X) if time_varying else (iv, X))
+        result.transitions = self.transitions.fit(data, self.network, X_fit)
+        if time_varying and not result.exponential:
+            raise NotImplementedError('time_varying=True is supported only for exponential edges: '
+                                      'other families would need left truncation of the pieces')
         return result
 
     @property
     def fitted(self):
-        return hasattr(self, 'train_log')
+        return hasattr(self, 'train_log') or getattr(self, '_fitted', False)
+
+    def __repr__(self):
+        edges = len(self.network.edges) if self.network is not None else '?'
+        states = len(self.network.states) if self.network is not None else '?'
+        name = type(self.transitions).__name__
+        edge = getattr(self.transitions, 'edge', None)
+        if edge is not None and not isinstance(self.transitions, ExponentialTransitionModel):
+            name += f'({edge if isinstance(edge, str) else getattr(edge, "__name__", type(edge).__name__)})'
+        parts = [f'states={states}', f'edges={edges}', f'transitions={name}']
+        if getattr(self, 'feature_columns', None):
+            parts.append(f'features={self.feature_columns}' + (', time-varying'
+                                                              if getattr(self, 'time_varying', False) else ''))
+        parts.append('fitted' if self.fitted else 'not fitted')
+        return f'ProcessModel({", ".join(parts)})'
+
+    def summary(self):
+        """Короткая сводка по рёбрам: ``src, dst, model, n_completed, p, mean_days`` (+ ``family``
+        у ``transitions="auto"``), по убыванию p внутри состояния."""
+        table = self.edges_table()
+        selection = getattr(self.transitions, 'selection', None)
+        if selection is not None and len(selection):
+            chosen = selection.loc[selection.chosen, ['src', 'dst', 'family']]
+            table = table.merge(chosen, on=['src', 'dst'], how='left')
+        columns = [c for c in ['src', 'dst', 'family', 'model', 'n_completed', 'p', 'mean_days'] if c in table]
+        return table[columns].sort_values(['src', 'p'], ascending=[True, False]).reset_index(drop=True)
+
+    def feature_effects(self):
+        """Влияние признаков по рёбрам: ``src, dst, feature, coef, time_ratio, effect``.
+
+        ``time_ratio`` — во сколько раз меняется время по ребру при росте закодированного признака
+        на 1 (одно стандартное отклонение train; для категории — 0 → 1): у экспоненты
+        exp(−β) (λ = λ₀·exp(β·z)), у остальных семейств exp(β) (масштаб времени exp(b₀ + β·z)).
+        ``effect`` — «дольше» (> 1) или «быстрее» (< 1). Рёбра без переходов не показываются.
+        """
+        return self.transitions.feature_effects()
 
     # --- закон шага -----------------------------------------------------------------------------
     def predict(self, X, **kw):
@@ -142,6 +220,8 @@ class ProcessModel:
         from .streamdata import frame, features_of
         X = frame(X)
         log = kw.pop('log', None)
+        if kw.pop('check_features', True):
+            self._check_features(X)
         if _uses_predict(self.transitions):
             return self.transitions.predict(X, network=self.network)
         steps = [None]*len(X)
@@ -160,6 +240,23 @@ class ProcessModel:
             steps[i] = SampledStep(draw, self.network.outgoing(state))
         return steps
 
+    def _check_features(self, X):
+        """Предупреждение, если признаки X не совпадают с признаками обучения."""
+        import warnings
+        from .streamdata import RESERVED
+        given = [c for c in X.columns if c not in RESERVED]
+        trained = list(getattr(self, 'feature_columns', []) or [])
+        if not self.fitted:
+            return
+        if not trained and given:
+            warnings.warn(f'Model was fitted without features: columns {given} are ignored. '
+                          'To use them, fit(log, features=[...])', UserWarning, stacklevel=3)
+        elif trained:
+            missing = [c for c in trained if c not in X.columns]
+            if missing:
+                warnings.warn(f'Features {missing} missing in X: training median used', UserWarning,
+                              stacklevel=3)
+
     def transition_parameters(self, state, X=None, history=None):
         return self.transitions.transition_parameters(state, X, history)
 
@@ -169,7 +266,7 @@ class ProcessModel:
         Модель без поддержки ``elapsed`` работает только на входе (elapsed = 0).
         """
         if not np.isfinite(elapsed) or elapsed < 0:
-            raise ValueError('elapsed должен быть конечным и неотрицательным')
+            raise ValueError('elapsed must be finite and non-negative')
         method = self.transitions.next_transition
         if elapsed == 0:
             return method(state, X, history, rng)
@@ -182,7 +279,7 @@ class ProcessModel:
     def _baseline(self, state):
         if hasattr(self.transitions, 'baseline_step'):
             return self.transitions.baseline_step(state)
-        return self.predict({'state': state})[0]
+        return self.predict({'state': state}, check_features=False)[0]
 
     @property
     def exponential(self):
@@ -202,6 +299,9 @@ class ProcessModel:
         нему; обе для «среднего» объекта (закодированные признаки = 0), с конкуренцией рёбер.
         """
         training = getattr(self, 'training_intervals', None)
+        diagnostics = getattr(self.transitions, 'diagnostics', None)
+        counts = (diagnostics.set_index(['src', 'dst'])[['n_completed', 'n_visits']].to_dict('index')
+                  if training is None and diagnostics is not None and len(diagnostics) else {})
         edges = getattr(self.transitions, 'edges', {})
         rows = []
         for src in self.network.edges.src.drop_duplicates():
@@ -211,9 +311,12 @@ class ProcessModel:
             for dst in self.network.outgoing(src):
                 model = edges.get((src, dst))
                 j = step.dst.index(dst) if dst in step.dst else None
-                completed = int((group.observed & (group.dst == dst)).sum()) if group is not None else 0
+                stored = counts.get((src, dst), {})
+                completed = int((group.observed & (group.dst == dst)).sum()) if group is not None \
+                    else int(stored.get('n_completed', 0))
+                visits = len(group) if group is not None else int(stored.get('n_visits', 0))
                 rows.append(dict(src=src, dst=dst, model=model.describe() if model is not None else '',
-                                 n_completed=completed, n_visits=len(group) if group is not None else 0,
+                                 n_completed=completed, n_visits=visits,
                                  rate=model.base if getattr(model, 'exponential', False) else np.nan,
                                  p=float(p.get(dst, 0.)),
                                  mean_days=step.mean_time(j) if j is not None and p.get(dst, 0) > 0 else np.inf))
@@ -250,10 +353,14 @@ class ProcessModel:
         return pd.DataFrame(rows, columns=['state', 'p_immediate', 'p_return', 'expected_visits'])
 
     # --- правдоподобие и метрики ----------------------------------------------------------------
-    def _prepared(self, log):
-        """Журнал по правилам модели и его интервалы (+ признаки на входе)."""
+    def _prepared(self, log, pieces=True):
+        """Журнал по правилам модели и его интервалы (+ признаки на входе).
+
+        У модели с ``time_varying`` при ``pieces=True`` интервалы разрезаны в моменты замеров.
+        """
         if isinstance(log, EventLog):
-            rules = dict(getattr(getattr(self, 'train_log', None), 'rules', None) or log.rules or {},
+            own = getattr(self, 'rules', None) or getattr(getattr(self, 'train_log', None), 'rules', None)
+            rules = dict(own or log.rules or {},
                          starts=self.network.starts, terminals=self.network.terminals)
             log = log.prepare(rules)
             events, iv = log.events, log.intervals()
@@ -263,8 +370,10 @@ class ProcessModel:
         X = None
         if getattr(self, 'feature_columns', None):
             if not isinstance(log, EventLog):
-                raise ValueError('Для признаков передайте EventLog')
+                raise ValueError('Features require an EventLog')
             X = entry_features(log, events, iv, self.history_features, self.feature_columns)
+        if pieces and getattr(self, 'time_varying', False):
+            iv, X = time_varying_pieces(log, iv, X)
         return log, iv, X
 
     def nll(self, log):
@@ -284,8 +393,9 @@ class ProcessModel:
         kept = iv.loc[~iv.case_id.isin(unseen_cases)]
         value = -self.transitions.log_likelihood(kept, X.loc[kept.index] if X is not None else None) \
             if len(kept) else np.nan
+        n_intervals = kept['interval'].nunique() if 'interval' in kept else len(kept)
         return dict(unseen_share=len(unseen_cases) / iv.case_id.nunique(),
-                    nll_per_interval=value / len(kept) if len(kept) else np.nan,
+                    nll_per_interval=value / n_intervals if len(kept) else np.nan,
                     nll_per_trace=value / kept.case_id.nunique() if len(kept) else np.nan)
 
     def metrics(self, test, metrics='all', **kw):
@@ -301,12 +411,13 @@ class ProcessModel:
     def _train_intervals(self, train=None):
         train = train if train is not None else getattr(self, 'train_log', None)
         if train is None:
-            raise ValueError('Модель не обучена: передайте train= (журнал, по которому считать частоты цензуры)')
-        return self._prepared(train)[1]
+            raise ValueError('No training log (model not fitted or saved with keep_data=False): '
+                             'pass train= (the log for censoring frequencies)')
+        return self._prepared(train, pieces=False)[1]
 
     def _single_bounds(self):
         if len(self.network.starts) != 1 or len(self.network.terminals) != 1:
-            raise NotImplementedError('Сеть Петри и автомат — для одного начала и одного терминала')
+            raise NotImplementedError('Petri net and automaton need a single start and a single terminal')
         return self.network.starts[0], self.network.terminals[0]
 
     def _estimates(self):
@@ -355,13 +466,30 @@ class ProcessModel:
             return visualizer.plot_network(self, **kwargs)
         if kind == 'petri':
             return visualizer.plot_petri(self, **kwargs)
-        raise ValueError(f'kind: network или petri, получено {kind!r}')
+        raise ValueError(f'kind: network or petri, got {kind!r}')
 
-    def save(self, path):
-        """Сохранить модель целиком (pickle). Загружать только из доверенных файлов."""
+    def without_data(self):
+        """Копия без обучающих данных (журнал, интервалы, признаки обучения): параметры, сеть и
+        кодировщик остаются. Не работают ``update`` и то, что требует обучающий журнал без
+        ``train=`` (сеть Петри с CENS, ``to_sdfa(censoring=True)``, IBS)."""
+        model = copy(self)
+        for name in ('train_log', 'training_intervals'):
+            model.__dict__.pop(name, None)
+        transitions = copy(self.transitions)
+        for name in ('training', 'training_X'):
+            transitions.__dict__.pop(name, None)
+        if hasattr(transitions, '_cache'):
+            transitions._cache = {}
+        model.transitions = transitions
+        model._fitted = self.fitted
+        return model
+
+    def save(self, path, keep_data=True):
+        """Сохранить модель (pickle). ``keep_data=False`` — без обучающих данных (файл в разы меньше,
+        см. :meth:`without_data`). Загружать только из доверенных файлов."""
         import pickle
         with open(path, 'wb') as file:
-            pickle.dump(self, file)
+            pickle.dump(self if keep_data else self.without_data(), file)
 
     @classmethod
     def load(cls, path):
@@ -370,7 +498,7 @@ class ProcessModel:
         with open(path, 'rb') as file:
             model = pickle.load(file)
         if not isinstance(model, cls):
-            raise TypeError(f'В файле не {cls.__name__}')
+            raise TypeError(f'File does not contain a {cls.__name__}')
         return model
 
 

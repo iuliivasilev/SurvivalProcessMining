@@ -11,8 +11,13 @@
             return table                                        # база нормирует веса
 
 Запрет переходов есть у любого правила: ``SampleSelector(forbid=["Surgery"])`` — не входить в
-состояние, ``forbid=[("A", "Surgery")]`` — не идти по ребру; запрещённые выходы получают вес 0,
-остальные нормируются.
+состояние, ``forbid=[("A", "Surgery")]`` — не идти по ребру. Смысл запрета — ``forbid_mode``:
+
+* ``"renormalize"`` (по умолчанию) — выбор среди оставшихся: запрещённые выходы получают вес 0,
+  остальные нормируются, время до выхода по каждому ребру — как в модели;
+* ``"remove"`` — ребро исчезает из конкуренции: его «часы» больше не тикают, общий риск выхода
+  падает, объект ждёт дольше (для конкурирующих рёбер — :class:`~survpm.PerEdge`; у модели
+  «сначала выбор, потом время» это то же, что ``"renormalize"``). Шаг меняет :meth:`Selector.transform`.
 
 Готовые правила: :class:`SampleSelector` (по закону, по умолчанию), :class:`MostLikelySelector`,
 :class:`BestSelector`, :class:`WorstSelector`.
@@ -30,8 +35,8 @@ def law_weights(X, steps):
     """Веса по закону модели: p_d каждого шага (таблица ``case_id, dst, weight``)."""
     rows = [(cid, d, float(p)) for cid, step in zip(X.case_id, steps) for d, p in zip(step.dst, step.p)]
     if any(np.isnan(w) for _, _, w in rows):
-        raise NotImplementedError("Модель не даёт вероятностей p_d (только розыгрыш шага): "
-                                  "используйте ModelGenerator или SimulationForecaster")
+        raise NotImplementedError("Model gives no probabilities p_d (it can only sample a step): "
+                                  "use ModelGenerator or SimulationForecaster")
     return pd.DataFrame(rows, columns=WEIGHT_COLUMNS)
 
 
@@ -46,8 +51,29 @@ def _forbidden(forbid):
         elif isinstance(item, tuple) and len(item) == 2:
             edges.add(item)
         else:
-            raise ValueError(f"forbid: состояние или пара (src, dst), получено {item!r}")
+            raise ValueError(f"forbid: a state or a (src, dst) pair, got {item!r}")
     return frozenset(states), frozenset(edges)
+
+
+FORBID_MODES = ("renormalize", "remove")
+
+
+def restrict(step, keep):
+    """Шаг только с выходами ``keep`` (индексы ``step.dst``): запрещённые рёбра убраны из конкуренции."""
+    from .steps import ChoiceThenTimeStep, CompetingStep, EmptyStep, ExponentialStep
+    if len(keep) == len(step.dst):
+        return step
+    if not keep:
+        return EmptyStep()
+    if isinstance(step, ExponentialStep):
+        return ExponentialStep({step.dst[j]: step.rates[j] for j in keep})
+    if isinstance(step, CompetingStep):
+        return CompetingStep([step.dst[j] for j in keep], [step.models[j] for j in keep], step.Z,
+                             step.elapsed, step.n_grid)
+    if isinstance(step, ChoiceThenTimeStep):
+        return ChoiceThenTimeStep([step.dst[j] for j in keep], [step.prior[j] for j in keep],
+                                  [step.dists[j] for j in keep], step.elapsed)
+    raise NotImplementedError(f'forbid_mode="remove" does not support step {type(step).__name__}')
 
 
 class Selector(ABC):
@@ -55,14 +81,29 @@ class Selector(ABC):
 
     ``time="sample"`` — время разыгрывается из закона, ``"mean"`` — среднее.
     ``forbid`` — запрещённые выходы: состояния (``"Admission"``) и рёбра (``("Examination", "Admission")``).
+    ``forbid_mode`` — ``"renormalize"`` (выбор среди оставшихся, время как в модели) или
+    ``"remove"`` (ребро убрано из конкуренции, объект ждёт дольше); см. описание модуля.
     """
 
-    def __init__(self, time="sample", forbid=()):
+    def __init__(self, time="sample", forbid=(), forbid_mode="renormalize"):
         if time not in ("sample", "mean"):
-            raise ValueError('time: "sample" или "mean"')
+            raise ValueError('time: "sample" or "mean"')
+        if forbid_mode not in FORBID_MODES:
+            raise ValueError(f'forbid_mode: one of {FORBID_MODES}')
         self.time = time
         self.forbid = forbid
+        self.forbid_mode = forbid_mode
         self._states, self._edges = _forbidden(forbid)
+
+    def transform(self, X, steps):
+        """Шаги, которые видит правило. По умолчанию без изменений; при ``forbid_mode="remove"``
+        запрещённые рёбра убираются из закона шага (:func:`restrict`). Свой подкласс может так же
+        менять время или вероятности; прогнозы и генерация используют результат."""
+        if getattr(self, "forbid_mode", "renormalize") != "remove" or not self.forbid:
+            return steps
+        return [step if step.empty else
+                restrict(step, [j for j, d in enumerate(step.dst) if self.allows(state, d)])
+                for state, step in zip(X.state, steps)]
 
     def allows(self, src, dst):
         """Разрешён ли переход ``src → dst`` (не попал в ``forbid``)."""
@@ -77,13 +118,13 @@ class Selector(ABC):
         """Веса в порядке ``step.dst`` для каждой строки X (нормированные; нули, если выбирать нечего)."""
         table = pd.DataFrame(self.weights(X, steps, **kw))
         if list(table.columns[:3]) != WEIGHT_COLUMNS and not set(WEIGHT_COLUMNS) <= set(table.columns):
-            raise ValueError(f"weights должен вернуть колонки {WEIGHT_COLUMNS}")
+            raise ValueError(f"weights must return columns {WEIGHT_COLUMNS}")
         lookup = {(c, d): w for c, d, w in table[WEIGHT_COLUMNS].itertuples(index=False)}
         result = []
         for cid, state, step in zip(X.case_id, X.state, steps):
             w = np.array([lookup.get((cid, d), 0.) if self.allows(state, d) else 0. for d in step.dst], float)
             if (w < 0).any() or not np.isfinite(w).all():
-                raise ValueError("Веса должны быть конечными и неотрицательными")
+                raise ValueError("Weights must be finite and non-negative")
             result.append(w / w.sum() if w.sum() > 0 else w)
         return result
 
@@ -92,6 +133,7 @@ class Selector(ABC):
 
         ``rng`` — поток случайных чисел каждой строки (список той же длины, что X).
         """
+        steps = self.transform(X, steps)
         W = self.weight_matrix(X, steps, **kw)
         rows = []
         for cid, step, w, r in zip(X.case_id, steps, W, rng):
@@ -113,7 +155,9 @@ class SampleSelector(Selector):
 
     def select(self, X, steps, rng, **kw):
         # Розыгрыш шага целиком — только если веса не переопределены (иначе выбор идёт по весам).
-        if self.time != "sample" or self.forbid or type(self).weights is not SampleSelector.weights:
+        steps = self.transform(X, steps)       # forbid_mode="remove": запрещённых выходов в шаге уже нет
+        renormalize = self.forbid and getattr(self, "forbid_mode", "renormalize") == "renormalize"
+        if self.time != "sample" or renormalize or type(self).weights is not SampleSelector.weights:
             return super().select(X, steps, rng, **kw)
         rows = []
         for cid, step, r in zip(X.case_id, steps, rng):
@@ -149,8 +193,8 @@ def _one_hot(X, steps, score, best, target=None, selector=None):
 class MostLikelySelector(Selector):
     """Выход с наибольшим p_d; время по умолчанию — среднее."""
 
-    def __init__(self, time="mean", forbid=()):
-        super().__init__(time, forbid)
+    def __init__(self, time="mean", forbid=(), forbid_mode="renormalize"):
+        super().__init__(time, forbid, forbid_mode)
 
     def weights(self, X, steps, **kw):
         return _one_hot(X, steps, lambda row, step, allowed: step.p[allowed], True, selector=self)
@@ -167,7 +211,7 @@ def absorption(model, row, target):
     terminals = set(model.network.terminals)
     inner = [s for s in states if s not in terminals]
     X = pd.DataFrame([dict(features_of(row), case_id=s, state=s, elapsed=0.) for s in inner])
-    steps = model.predict(X) if inner else []
+    steps = model.predict(X, check_features=False) if inner else []
     index = {s: i for i, s in enumerate(inner)}
     A, b = np.eye(len(inner)), np.zeros(len(inner))
     for s, step in zip(inner, steps):
@@ -185,14 +229,14 @@ def absorption(model, row, target):
 class _TargetSelector(Selector):
     best = True
 
-    def __init__(self, target, model=None, time="sample", forbid=()):
-        super().__init__(time, forbid)
+    def __init__(self, target, model=None, time="sample", forbid=(), forbid_mode="renormalize"):
+        super().__init__(time, forbid, forbid_mode)
         self.target, self.model, self._cache = target, model, {}
 
     def weights(self, X, steps, model=None, **kw):
         model = model or self.model
         if model is None:
-            raise ValueError(f"{type(self).__name__}: нужна модель (model=...)")
+            raise ValueError(f"{type(self).__name__}: a model is required (model=...)")
         from .streamdata import features_of
 
         def score(row, step, allowed):

@@ -23,7 +23,7 @@ import numpy as np
 import pandas as pd
 
 from ..encoding import FeatureEncoder
-from .edges import EdgeModel, ExponentialEdge, edge_model
+from .edges import AutoEdge, EdgeModel, ExponentialEdge, edge_model
 
 
 class TransitionModel(Protocol):
@@ -36,21 +36,23 @@ class TransitionModel(Protocol):
 def _check_intervals(intervals, network, X):
     durations = intervals.duration.to_numpy(float)
     if len(intervals) == 0 or not np.isfinite(durations).all() or (durations <= 0).any():
-        raise ValueError('Нужны положительные конечные длительности')
+        raise ValueError('Durations must be positive and finite')
     edges = set(network.edges[['src', 'dst']].itertuples(index=False, name=None))
     observed = intervals.loc[intervals.observed, ['src', 'dst']].itertuples(index=False, name=None)
     if any(edge not in edges for edge in observed):
-        raise ValueError('Наблюдаемый переход отсутствует в сети')
+        raise ValueError('An observed transition is not in the network')
     if X is not None and not X.index.equals(intervals.index):
-        raise ValueError('Индекс X должен совпадать с индексом intervals')
+        raise ValueError('X index must match the intervals index')
 
 
 class PerEdge:
     """Независимые конкурирующие времена: своя :class:`~survpm.EdgeModel` на каждое ребро.
 
     ``edge`` — модель по умолчанию для всех рёбер: имя (``"exponential"``, ``"weibull"``,
-    ``"lognormal"``, ``"gamma"``, ``"loglogistic"``, своё через :func:`~survpm.register_edge_model`),
-    класс или объект EdgeModel (копируется на каждое ребро). ``overrides`` — другие модели для
+    ``"lognormal"``, ``"gamma"``, ``"loglogistic"``, ``"auto"`` — своё семейство на каждом ребре по AIC,
+    см. :class:`~survpm.AutoEdge`; своё через :func:`~survpm.register_edge_model`),
+    класс или объект EdgeModel (копируется на каждое ребро). После ``fit`` с ``"auto"`` таблица
+    выбора всех рёбер — :attr:`selection` (``src, dst, family, k, loglik, aic, bic, chosen``). ``overrides`` — другие модели для
     отдельных рёбер: ``{("A", "B"): "lognormal"}``. ``clip`` и ``log_features`` передаются в
     :class:`~survpm.FeatureEncoder`. ``fit`` возвращает новую обученную модель; обученные рёбра —
     словарь :attr:`edges`, подпись ребра — :meth:`describe`.
@@ -63,6 +65,7 @@ class PerEdge:
         self.encoder = None
         self.network = None
         self.edges = {}
+        self.selection = None
         self._cache = {}
 
     # --- обучение -------------------------------------------------------------------------
@@ -88,29 +91,35 @@ class PerEdge:
         durations = intervals.duration.to_numpy(float)
         src, dst = intervals.src.to_numpy(), intervals.dst.to_numpy()
         observed = intervals.observed.to_numpy(bool)
-        rows = []
+        rows, selection = [], []
         for s, d in network.edges[['src', 'dst']].itertuples(index=False, name=None):
             mask = src == s
             events = observed[mask] & (dst[mask] == d)
             model = result._template(s, d).fit(durations[mask], events.astype(float), Z[mask])
+            if isinstance(model, AutoEdge):          # "auto": в edges — сама выбранная модель
+                selection.append(model.table.assign(src=s, dst=d))
+                model = model.best
             result.edges[s, d] = model
             rows.append(dict(src=s, dst=d, model=model.describe(), n_completed=int(events.sum()),
                              n_visits=int(mask.sum()), success=True,
                              status='ok' if events.any() else 'no_events'))
         result.diagnostics = pd.DataFrame(rows)
+        columns = ['src', 'dst', 'family', 'k', 'loglik', 'aic', 'bic', 'chosen']
+        result.selection = (pd.concat(selection, ignore_index=True)[columns] if selection
+                            else pd.DataFrame(columns=columns))
         return result
 
     def update(self, intervals, X=None):
         """Дообучить на новых интервалах: ``fit`` на старых и новых вместе."""
         if not hasattr(self, 'training'):
-            raise ValueError('Перед update вызовите fit')
+            raise ValueError('Call fit before update')
         if (self.training_X is None) != (X is None):
-            raise ValueError('Передайте тот же набор признаков, что при fit')
+            raise ValueError('Pass the same features as in fit')
         if X is not None:
             if not X.index.equals(intervals.index):
-                raise ValueError('Индекс X должен совпадать с индексом intervals')
+                raise ValueError('X index must match the intervals index')
             if list(X.columns) != list(self.training_X.columns):
-                raise ValueError('Колонки X должны совпадать с признаками при fit')
+                raise ValueError('X columns must match the features used in fit')
         data = pd.concat([self.training, intervals], ignore_index=True)
         frame = pd.concat([self.training_X, X], ignore_index=True) if X is not None else None
         return self.fit(data, self.network, frame)
@@ -176,7 +185,7 @@ class PerEdge:
     def next_transition(self, state, X, history, rng, elapsed=0):
         """Розыгрыш ``(dst, dt)`` из ``state`` при признаках ``X`` (словарь) и прошедших ``elapsed`` днях."""
         if not np.isfinite(elapsed) or elapsed < 0:
-            raise ValueError('elapsed должен быть конечным и неотрицательным')
+            raise ValueError('elapsed must be finite and non-negative')
         row = dict(X or {}, state=state, elapsed=float(elapsed))
         return self.predict(pd.DataFrame([row]))[0].sample(rng)
 
@@ -184,11 +193,11 @@ class PerEdge:
     def log_likelihood(self, intervals, X=None):
         """log L интервалов с цензурой: Σ по рёбрам вкладов моделей рёбер."""
         if self.encoder is not None and (X is None or not X.index.equals(intervals.index)):
-            raise ValueError('Передайте X с индексом интервалов')
+            raise ValueError('Pass X indexed like the intervals')
         sources = {s for s, _ in self.edges}
         unknown = set(intervals.src) - sources
         if unknown:
-            raise ValueError(f'Неизвестное исходное состояние: {sorted(unknown, key=str)[0]}')
+            raise ValueError(f'Unknown source state: {sorted(unknown, key=str)[0]}')
         observed = intervals.observed.to_numpy(bool)
         src, dst = intervals.src.to_numpy(), intervals.dst.to_numpy()
         if any((s, d) not in self.edges for s, d in zip(src[observed], dst[observed])):
@@ -224,6 +233,25 @@ class PerEdge:
         """Коэффициенты признаков ``{(src, dst): β}`` у рёбер, где они есть."""
         return {e: m.coef for e, m in self.edges.items() if hasattr(m, 'coef')}
 
+    def feature_effects(self):
+        """Влияние признаков по рёбрам (см. :meth:`survpm.ProcessModel.feature_effects`)."""
+        columns = ['src', 'dst', 'family', 'feature', 'sd', 'coef', 'time_ratio', 'effect']
+        if self.encoder is None:
+            return pd.DataFrame(columns=columns)
+        names, sd = self.encoder.names_, self.encoder.std_
+        rows = []
+        for (src, dst), model in self.edges.items():
+            coef = np.asarray(getattr(model, 'coef', np.zeros(0)), float)
+            if not len(coef) or getattr(model, 'never', False) or getattr(model, 'base', 1.) == 0:
+                continue
+            family = 'exponential' if model.exponential else getattr(model, 'family', type(model).__name__)
+            for name, b in zip(names, coef):
+                ratio = float(np.exp(-b if model.exponential else b))
+                rows.append(dict(src=src, dst=dst, family=family, feature=name, sd=float(sd[name]),
+                                 coef=float(b), time_ratio=ratio,
+                                 effect='slower' if ratio > 1 else 'faster' if ratio < 1 else 'none'))
+        return pd.DataFrame(rows, columns=columns)
+
     def transition_parameters(self, state, X=None, history=None):
         """Интенсивности выходов из ``state`` (только экспоненциальные рёбра): словарь;
         для таблицы X — список словарей по строкам."""
@@ -234,7 +262,7 @@ class PerEdge:
         Z = self.encoder.transform(frame) if batch and self.encoder is not None else self.encode(frame)
         dst = self._out(state)
         if any(not self.edges[state, d].exponential for d in dst):
-            raise NotImplementedError('Интенсивности есть только у экспоненциальных рёбер; используйте predict')
+            raise NotImplementedError('Rates exist only for exponential edges; use predict')
         rates = np.column_stack([self.edges[state, d].rate(Z) for d in dst]) if dst else np.zeros((len(frame), 0))
         result = [dict(zip(dst, map(float, r))) for r in rates]
         return result if batch else result[0]
@@ -248,10 +276,10 @@ class ExponentialTransitionModel(PerEdge):
     """
     def __init__(self, rates=None, l2=1., clip=True, log_features=()):
         if l2 < 0:
-            raise ValueError('l2 должен быть неотрицательным')
+            raise ValueError('l2 must be non-negative')
         rates = dict(rates or {})
         if any(not np.isfinite(v) or v < 0 for v in rates.values()):
-            raise ValueError('Интенсивности должны быть конечными и неотрицательными')
+            raise ValueError('Rates must be finite and non-negative')
         super().__init__(ExponentialEdge(l2=l2), clip=clip, log_features=log_features)
         self.l2 = l2
         self.edges = {edge: ExponentialEdge(l2=l2, rate=rate) for edge, rate in rates.items()}
@@ -260,19 +288,25 @@ class ExponentialTransitionModel(PerEdge):
         return ExponentialTransitionModel(l2=self.l2, clip=self.clip, log_features=self.log_features)
 
 
-_TRANSITION_MODELS = {'exponential': ExponentialTransitionModel, 'per_edge': PerEdge}
-
-
 def register_transition_model(name, factory):
-    """Register a model factory without silently replacing an existing name."""
-    if name in _TRANSITION_MODELS:
-        raise ValueError(f'Transition model already registered: {name}')
-    _TRANSITION_MODELS[name] = factory
+    """Своя модель переходов целиком по имени (тот же реестр, что у :func:`~survpm.register_model`)."""
+    from .edges import register_model
+    register_model(name, factory)
 
 
 def create_transition_model(name, **kwargs):
+    """Модель переходов по имени: имя модели ребра даёт :class:`PerEdge` с ней на всех рёбрах
+    (``"exponential"`` — :class:`ExponentialTransitionModel`), имя модели переходов — её саму."""
+    from .edges import _EDGE_MODELS
+    if name == 'exponential':
+        return ExponentialTransitionModel(**kwargs)
+    if name == 'per_edge':
+        return PerEdge(**kwargs)
     try:
-        factory = _TRANSITION_MODELS[name]
+        factory = _EDGE_MODELS[name]
     except KeyError:
-        raise ValueError(f'Unknown transition model: {name}') from None
-    return factory(**kwargs)
+        raise ValueError(f'Unknown model: {name}; available {sorted(_EDGE_MODELS)}') from None
+    if isinstance(factory, type) and issubclass(factory, EdgeModel):
+        return PerEdge(name) if not kwargs else PerEdge(factory(**kwargs))
+    obj = factory(**kwargs)
+    return PerEdge(obj) if isinstance(obj, EdgeModel) else obj
