@@ -55,6 +55,9 @@ def _step(model, state, X=None):
 
 
 class Visualizer(Protocol):
+    """Рисунки модели: сеть, кривые времени ребра, сравнение с Каплан–Майером. Готовые —
+    ``GraphvizVisualizer`` и ``MatplotlibVisualizer``."""
+
     def plot_network(self, network, **kwargs): ...
     def plot_edge_curves(self, model, edge, times=None, **kwargs): ...
     def compare_km(self, model, log, edge): ...
@@ -175,20 +178,34 @@ class GraphvizVisualizer:
         network = network or discover(log)
         iv = log.intervals()
         graph = self._graph()
-        self._nodes(graph, network, iv.src.value_counts().add(
-            iv.loc[iv.observed].dst.value_counts(), fill_value=0).astype(int).to_dict())
+        # Посещение нетерминала — один интервал (в том числе оборванный), терминала — один переход в него.
+        arrivals = iv.loc[iv.observed & iv.dst.isin(network.terminals)].dst.value_counts()
+        self._nodes(graph, network, {**iv.src.value_counts().to_dict(), **arrivals.to_dict()})
         counts = iv.loc[iv.observed].groupby(["src", "dst"]).size()
         for src, dst in network.edges[["src", "dst"]].itertuples(index=False, name=None):
             graph.edge(src, dst, label=str(int(counts.get((src, dst), 0))))
         return graph
 
-    def plot_network(self, model, log=None, **kwargs):
+    def plot_network(self, model, log=None, selector=None, **kwargs):
         """Сеть :class:`Network` или :class:`ProcessModel`. У модели на рёбрах ``p`` (вероятность
         выхода) и подпись модели ребра (``describe``), в узлах — среднее ожидание; с ``log`` —
-        ещё число переходов."""
+        ещё число переходов. ``selector`` — правило выбора: переходы, которые оно убрало, нарисованы
+        красным пунктиром, состояния, куда больше не попасть, — серым."""
         network = getattr(model, "network", model)
         graph = self._graph()
-        table = model.edges_table().set_index(["src", "dst"]) if hasattr(model, "edges_table") else None
+        table, removed, reachable = None, set(), set(network.states)
+        if hasattr(model, "edges_table"):
+            table = model.edges_table(**({} if selector is None else {"selector": selector})).set_index(["src", "dst"])
+        if selector is not None:
+            if table is None:
+                raise ValueError("selector needs a fitted model, not a network")
+            removed = set(table.index[~(table.p > 0)])
+            reachable, queue = set(network.starts), list(network.starts)
+            while queue:
+                src = queue.pop()
+                new = {d for s, d in table.index if s == src and (s, d) not in removed} - reachable
+                reachable |= new
+                queue.extend(new)
         counts = None
         if log is not None:
             iv = log.intervals()
@@ -200,9 +217,18 @@ class GraphvizVisualizer:
                 rows = rows.loc[rows.p > 0]
                 if len(rows):
                     label += f"\n{(rows.p * rows.mean_days).sum() / rows.p.sum():.2g} d"
-            graph.node(state, label=label, shape="doublecircle" if state in network.terminals else "circle",
-                       style="filled", fillcolor="#cde2fb" if state in network.starts else "white")
+            gone = {} if state in reachable else dict(color="#9c9c9c", fontcolor="#9c9c9c")
+            graph.node(state, label=label if state in reachable else f"{state}\nunreachable",
+                       shape="doublecircle" if state in network.terminals else "circle",
+                       style="filled" if state in reachable else "filled,dashed",
+                       fillcolor="#cde2fb" if state in network.starts else "white", **gone)
         for src, dst in network.edges[["src", "dst"]].itertuples(index=False, name=None):
+            if src not in reachable:
+                graph.edge(src, dst, style="dashed", color="#cccccc")
+                continue
+            if (src, dst) in removed:
+                graph.edge(src, dst, label="removed", style="dashed", color="#dc3c3d", fontcolor="#dc3c3d")
+                continue
             parts = []
             if table is not None and (src, dst) in table.index:
                 row = table.loc[(src, dst)]

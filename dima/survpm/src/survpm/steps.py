@@ -16,6 +16,7 @@
 from abc import ABC, abstractmethod
 
 import numpy as np
+from ._compat import trapezoid
 import pandas as pd
 from scipy import stats
 
@@ -73,7 +74,7 @@ class StepDistribution(ABC):
         """Среднее время при выходе ``j`` (по умолчанию численно по :meth:`time_cdf`)."""
         upper = upper or 1e4
         grid = np.linspace(0, upper, 200_001)
-        return float(np.trapezoid(1 - self.time_cdf(grid)[j], grid))
+        return float(trapezoid(1 - self.time_cdf(grid)[j], grid))
 
     def exit_cdf(self, t):
         """P(выход j, T ≤ t): ``p_j · time_cdf_j(t)``."""
@@ -139,7 +140,9 @@ class CompetingStep(StepDistribution):
 
     Интеграл считается на сетке (0 и ``n_grid`` точек в геометрической прогрессии до момента,
     когда S < 1e−9): падение S в каждой ячейке делится между рёбрами пропорционально приросту
-    H_d. ``p`` — вероятности выходов (сумма 1 − S(∞); меньше 1, если часть объектов не уходит
+    H_d. Для полностью дискретной модели скачки в одной ячейке считаются одновременными,
+    приоритет задаёт порядок рёбер. Для близких разных скачков увеличьте n_grid.
+    ``p`` — вероятности выходов (сумма 1 − S(∞); меньше 1, если часть объектов не уходит
     никогда). :meth:`sample` точен: разыгрывает время каждого ребра и берёт минимум.
     Сетка строится при первом обращении к ``p``/``time_cdf``: розыгрышу она не нужна.
     """
@@ -152,6 +155,27 @@ class CompetingStep(StepDistribution):
     def empty(self):
         return len(self.dst) == 0
 
+    def event_mass(self, j, duration):
+        """P(T = duration, выход j) по скачкам исходных S без интерполяции.
+
+        При совпадении времён выигрывает первое ребро, как в sample (argmin).
+        Более ранние в списке часы должны показать T > t, более поздние — T ≥ t.
+        """
+        t = self.elapsed + duration
+        before = np.nextafter(t, -np.inf) if duration > 0 else t
+        mass = 1.
+        for i, model in enumerate(self.models):
+            alive, left, right = model.survival(np.array([self.elapsed, before, t]), self.Z)[0]
+            if alive <= 0:
+                return 0.
+            factor = left - right if i == j else (right if i < j else left)
+            mass *= np.clip(factor / alive, 0., 1.)
+        return float(mass)
+
+    def survival(self, times):
+        """Вероятность отсутствия выхода непосредственно по законам рёбер."""
+        return np.exp(-self._hazards(np.atleast_1d(times)).sum(axis=0))
+
     def _hazards(self, t):
         """H_d(t) условно на ``elapsed``: массив ``(len(dst), len(t))``."""
         t = np.asarray(t, float)
@@ -163,6 +187,15 @@ class CompetingStep(StepDistribution):
             rows.append(-np.log(np.clip(cond, 1e-300, 1.)))
         return np.array(rows)
 
+    @staticmethod
+    def _discrete_drop(dH, alive):
+        """Вероятность первого срабатывания в ячейке с учётом порядка рёбер."""
+        jumps = -np.expm1(-dH)
+        # Не оставляем искусственный хвост из-за нижней границы в _hazards.
+        prior = np.ones_like(jumps)
+        prior[1:] = np.cumprod(1 - jumps[:-1], axis=0)
+        return alive * prior * jumps
+
     def _build(self):
         if self._grid is not None:
             return self._grid
@@ -173,10 +206,13 @@ class CompetingStep(StepDistribution):
         H = self._hazards(grid)
         S = np.exp(-H.sum(axis=0))
         dH = np.diff(H, axis=1)
-        total = dH.sum(axis=0)
-        share = np.divide(dH, total, out=np.full_like(dH, 1 / len(self.dst)), where=total > 0)
-        drop = np.clip(S[:-1] - S[1:], 0, None)
-        cif = np.concatenate([np.zeros((len(self.dst), 1)), np.cumsum(share * drop, axis=1)], axis=1)
+        if all(m.discrete for m in self.models):
+            increments = self._discrete_drop(dH, S[:-1])
+        else:
+            total = dH.sum(axis=0)
+            share = np.divide(dH, total, out=np.full_like(dH, 1 / len(self.dst)), where=total > 0)
+            increments = share * np.clip(S[:-1] - S[1:], 0, None)
+        cif = np.concatenate([np.zeros((len(self.dst), 1)), np.cumsum(increments, axis=1)], axis=1)
         self._grid = (grid, cif, S)
         return self._grid
 
@@ -197,8 +233,15 @@ class CompetingStep(StepDistribution):
         return self.dst[j], float(times[j])
 
     def exit_cdf(self, t):
+        if len(self.models) == 1 and self.models[0].discrete:
+            return (1 - self.survival(t))[None, :]
         grid, cif, _ = self._build()
         t = np.atleast_1d(np.asarray(t, float))
+        if all(m.discrete for m in self.models):
+            t = np.clip(t, 0., grid[-1])
+            idx = np.searchsorted(grid, t, side="right") - 1
+            start = self._hazards(grid[idx])
+            return cif[:, idx] + self._discrete_drop(self._hazards(t) - start, np.exp(-start.sum(axis=0)))
         return np.array([np.interp(t, grid, row) for row in cif])
 
     def time_cdf(self, t):
@@ -260,6 +303,11 @@ class ChoiceThenTimeStep(StepDistribution):
         if self.elapsed == 0:
             j = rng.choice(len(self.prior), p=self.prior)
             return self.dst[j], self._draw(self.dists[j], rng)
+        if all(not callable(d) for d in self.dists):     # точно: выход по условным p, время — обратной S
+            if self.p.sum() <= 0:
+                return None, np.inf
+            j = rng.choice(len(self.p), p=self.p / self.p.sum())
+            return self.dst[j], self._conditional_time(j, rng)
         for _ in range(100_000):    # совместное (выход, время) при условии T > elapsed
             j = rng.choice(len(self.prior), p=self.prior)
             t = self._draw(self.dists[j], rng)
@@ -267,7 +315,16 @@ class ChoiceThenTimeStep(StepDistribution):
                 return self.dst[j], t - self.elapsed
         raise ValueError("Could not sample a time conditional on elapsed")
 
+    def _conditional_time(self, j, rng):
+        d = _scipy(self.dists[j])
+        alive = d.sf(self.elapsed)
+        if alive <= 0:
+            return np.inf
+        return float(max(d.isf(rng.random() * alive) - self.elapsed, 0.))
+
     def sample_time(self, j, rng):
+        if self.elapsed > 0 and not callable(self.dists[j]):
+            return self._conditional_time(j, rng)
         for _ in range(100_000):
             t = self._draw(self.dists[j], rng)
             if t > self.elapsed:
@@ -299,13 +356,16 @@ class SampledStep(StepDistribution):
 
     Работает с :class:`~survpm.SampleSelector` (генерация и ``SimulationForecaster``).
     """
-    def __init__(self, draw, dst=()):
-        self._sample, self.dst = draw, list(dst)
+    def __init__(self, draw, dst=None):
+        # dst не задан — выходы неизвестны заранее (шаг не пустой, розыгрыш решает сам);
+        # dst=[] — выходов нет.
+        self._sample, self._known = draw, dst is not None
+        self.dst = list(dst) if dst is not None else []
         self.p = np.full(len(self.dst), np.nan)
 
     @property
     def empty(self):
-        return len(self.dst) == 0
+        return self._known and len(self.dst) == 0
 
     def sample(self, rng):
         return self._sample(rng)
@@ -317,14 +377,88 @@ class SampledStep(StepDistribution):
         raise NotImplementedError("Model can only sample a step; analytic forecasting is unavailable")
 
 
-class ChoiceThenTimeModel:
+class StepModel(ABC):
+    """Модель шага: по таблице X — закон следующего шага для каждой строки. Обязательный метод —
+    :meth:`predict`; обязательный атрибут — :attr:`network`.
+
+    Это вход :class:`~survpm.ModelGenerator`, :class:`~survpm.MarkovForecaster`,
+    :class:`~survpm.GridForecaster`, :class:`~survpm.SimulationForecaster` и метрик. Готовые
+    реализации — :class:`~survpm.ProcessModel` (обучается по журналу) и :class:`ChoiceThenTimeModel`
+    (заданная истина). Наследоваться не обязательно: подходит любой объект с теми же атрибутами
+    и ``predict``; базовый класс даёт значения по умолчанию и проверку ``survpm.testing.check_step_model``.
+
+    Контракт ``predict(X, **kw)``:
+
+    * ``X`` — таблица :meth:`StreamData.at <survpm.streamdata.StreamData.at>`: ``case_id, state, elapsed, time``
+      и признаки; ``elapsed`` — дни в текущем состоянии на «сейчас»;
+    * ответ — список :class:`StepDistribution` той же длины и в том же порядке, что строки X;
+    * терминал или состояние без выходов — :class:`EmptyStep` (или шаг с ``empty == True``);
+    * при ``elapsed > 0`` шаг условный: за ``elapsed`` выхода не было (у экспоненты не важно);
+    * пропущенный признак (нет колонки или NaN) — не ошибка: модель решает сама (обычно медиана
+      обучения); время — в днях; модель не меняет X и не хранит состояние между вызовами;
+    * ``kw`` может содержать ``log`` (журнал, по которому построена X) и ``check_features``.
+
+    Атрибуты: ``network`` — :class:`~survpm.Network` (старты и терминалы); ``history_features`` —
+    построитель признаков истории для :class:`~survpm.streamdata.DefaultStreamData` (``None`` — без них);
+    ``features_at`` — ``"entry"`` или ``"now"`` (на какой момент брать замеры);
+    ``feature_columns`` — признаки, которые модель читает из X (``None`` — неизвестно, StreamData
+    считает все).
+    """
+    network = None
+    history_features = None
+    features_at = "entry"
+    feature_columns = None
+
+    @abstractmethod
+    def predict(self, X, **kw):
+        """Список :class:`StepDistribution`, по одному на строку X."""
+
+    def evaluate(self, test, metrics='all', **kwargs):
+        """Метрики модели на журнале ``test`` одной таблицей ``level, model, metric, value`` — то же,
+        что :func:`survpm.evaluate(model, test, ...) <survpm.evaluate>`: следующее событие (закон
+        шага), время до терминала (прогноз от старта; у модели без своего прогноза —
+        :class:`~survpm.SimulationForecaster`), журнал (генерация «как тест»), NLL (если у модели есть
+        ``nll``), при ``truth=`` — структура и восстановление. Неприменимые метрики из ``"all"``
+        пропускаются с причиной."""
+        from .metrics.evaluation import evaluate
+        return evaluate(self, test, metrics, **kwargs)
+
+
+def _of_x(value, row):
+    """Значение или функция строки X (словарь признаков)."""
+    return value(row) if callable(value) else value
+
+
+def _dist_for(dist, row):
+    """``(семейство, параметры)`` с параметрами-функциями строки X → числа; ``callable(rng)`` — как есть."""
+    if callable(dist) or not any(callable(v) for v in dist[1].values()):
+        return dist
+    kind, par = dist
+    return kind, {k: _of_x(v, row) for k, v in par.items()}
+
+
+class ChoiceThenTimeModel(StepModel):
     """Заданная истина: выход по ``p``, время из ``dist`` выбранного ребра.
 
-    ``edges`` — словари ``src, dst, p, dist``. Сеть строится по рёбрам: ``starts`` — состояния
-    без входов, ``terminals`` — без выходов (или заданные явно). Признаки не используются.
-    Пример — синтетика A–D: ``ModelGenerator(ChoiceThenTimeModel(edges)).generate(EventLog.start(...))``.
+    ``edges`` — словари ``src, dst, p, dist``. ``p`` — число или функция строки X
+    (``lambda x: 0.8 if x["Age"] > 60 else 0.3``); ``dist`` — ``(семейство, параметры)`` как в
+    :func:`sample_time`, где каждый параметр — число или функция строки X
+    (``("exponential", {"mean": lambda x: 2 + x["history_visits"]})``), или ``callable(rng)``.
+    Вероятности выходов из состояния нормируются по строке. Строка X — словарь со всеми колонками
+    (``state``, ``elapsed``, статические признаки, замеры, ``history_visits``…); отсутствующий
+    признак читайте через ``x.get(name, default)``.
+
+    Сеть строится по рёбрам: ``starts`` — состояния без входов, ``terminals`` — без выходов
+    (или заданные явно). Пример — синтетика A–D:
+    ``ModelGenerator(ChoiceThenTimeModel(edges)).generate(EventLog.start(...))``.
+
+    ``features_at="now"`` — X берётся с последними замерами на «сейчас» (нужно, чтобы шаг реагировал на
+    замеры между событиями, :class:`~survpm.dynamics.MeasurementProcess`); по умолчанию — на входе в состояние.
     """
-    def __init__(self, edges, starts=None, terminals=None):
+    def __init__(self, edges, starts=None, terminals=None, features_at="entry"):
+        if features_at not in ("entry", "now"):
+            raise ValueError('features_at: "entry" or "now"')
+        self.features_at = features_at
         self.edges = [dict(e) for e in edges]
         src = {e["src"] for e in self.edges}
         dst = {e["dst"] for e in self.edges}
@@ -335,15 +469,22 @@ class ChoiceThenTimeModel:
         self._out = {}
         for e in self.edges:
             self._out.setdefault(e["src"], []).append(e)
+        self.depends_on_x = any(callable(e["p"]) or (not callable(e["dist"])
+                                                       and any(callable(v) for v in e["dist"][1].values()))
+                                for e in self.edges)
 
     def predict(self, X, **kw):
         X = frame(X)
         steps = []
-        for state, elapsed in zip(X.state, X.elapsed):
+        rows = X.to_dict("records") if self.depends_on_x else [None] * len(X)
+        for state, elapsed, row in zip(X.state, X.elapsed, rows):
             out = self._out.get(state, [])
             if not out or state in self.network.terminals:
                 steps.append(EmptyStep())
                 continue
-            steps.append(ChoiceThenTimeStep([e["dst"] for e in out], [e["p"] for e in out],
-                                            [e["dist"] for e in out], elapsed))
+            p = [float(_of_x(e["p"], row)) for e in out]
+            if any(not np.isfinite(v) or v < 0 for v in p):
+                raise ValueError(f"Edge probabilities from {state!r} must be finite and non-negative, got {p}")
+            steps.append(ChoiceThenTimeStep([e["dst"] for e in out], p,
+                                            [_dist_for(e["dist"], row) for e in out], elapsed))
         return steps

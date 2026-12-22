@@ -4,16 +4,27 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "survpm"
-version = "0.5.0"
-description = "Стохастические сети состояний с правым цензурированием, оцениваемые по журналам событий"
+version = "1.0.0"
+description = "Process models from event logs with censored (unfinished) traces: state networks, transition times, forecasting, log generation and evaluation"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["numpy>=1.24", "pandas>=2.0", "scipy>=1.10"]
+keywords = ["process mining", "survival analysis", "censoring", "event logs", "petri nets"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = ["numpy>=1.24", "pandas>=2.0,<3", "scipy>=1.10"]
 
 [project.optional-dependencies]
 pm4py = ["pm4py>=2.7", "graphviz"]
 metrics = ["pm4py>=2.7", "graphviz", "ebi-pm", "pot", "jellyfish", "scikit-survival"]
+ml = ["scikit-learn>=1.2", "scikit-survival"]
 test = ["pytest"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

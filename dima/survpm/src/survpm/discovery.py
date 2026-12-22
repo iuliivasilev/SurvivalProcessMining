@@ -8,6 +8,9 @@ from .network import Network
 
 @runtime_checkable
 class PetriBackend(Protocol):
+    """Восстановление структуры процесса по журналу: ``discover(log) → Network``. Готовые —
+    ``DirectlyFollowsBackend`` (DFG без внешних зависимостей) и ``Pm4pyBackend`` (алгоритмы PM4Py)."""
+
     def discover(self, log: EventLog) -> Network: ...
 
 

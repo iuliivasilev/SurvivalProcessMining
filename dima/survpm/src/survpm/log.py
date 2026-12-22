@@ -30,34 +30,62 @@ def prepare(raw, start, terminal, observation_end=None, reason="lost", repeats="
     if repeats not in REPEATS:
         raise ValueError(f"repeats={repeats!r}; allowed: {REPEATS}")
     raw = raw.sort_values(["case_id", "timestamp"], kind="stable")
-    parts, case_rows = [], []
-    for case_id, group in raw.groupby("case_id", sort=False):
-        activities = group["activity"].to_numpy()
-        starts = np.flatnonzero(np.isin(activities, [start] if isinstance(start, str) else start))
-        if not len(starts):
-            continue
-        group, activities = group.iloc[starts[0]:], activities[starts[0]:]
-        ends = np.flatnonzero(np.isin(activities, [terminal] if isinstance(terminal, str) else terminal))
-        if len(ends):
-            group, activities = group.iloc[:ends[0] + 1], activities[:ends[0] + 1]
-        event = len(ends) > 0
-        end = group["timestamp"].iloc[-1]
-        if not event and observation_end is not None and case_id in observation_end.index:
-            end = max(end, observation_end[case_id])
-        new_state = activities[1:] != activities[:-1]
-        if repeats == "simultaneous":
-            times = group["timestamp"].to_numpy()
-            new_state |= times[1:] != times[:-1]
-        elif repeats == "keep":
-            new_state[:] = True
-        parts.append(group.iloc[np.flatnonzero(np.r_[True, new_state])])
-        case_reason = reason.get(case_id, "lost") if isinstance(reason, pd.Series) else reason
-        case_rows.append(dict(case_id=case_id, entry=group["timestamp"].iloc[0], end=end, event=int(event),
-                              reason="" if event else case_reason, last_state=activities[-1]))
-    if not parts:
+    n = len(raw)
+    if not n:
         raise ValueError(f"No trace contains start={start!r}")
-    log = pd.concat(parts)[COLUMNS].reset_index(drop=True)
-    cases = pd.DataFrame(case_rows)
+    # Векторно по всем трассам сразу: границы трасс в отсортированном журнале.
+    case = raw["case_id"].to_numpy()
+    activity = raw["activity"].to_numpy()
+    times = raw["timestamp"].to_numpy()
+    first = np.r_[True, case[1:] != case[:-1]]
+    group = np.cumsum(first) - 1
+    offset = np.flatnonzero(first)
+
+    def within(x):
+        """Накопленная сумма внутри трассы."""
+        total = np.cumsum(x)
+        return total - np.r_[0, total[offset[1:] - 1]][group]
+
+    is_start = np.isin(activity, [start] if isinstance(start, str) else list(start))
+    started = within(is_start) > 0
+    is_end = np.isin(activity, [terminal] if isinstance(terminal, str) else list(terminal)) & started
+    keep = started & (within(is_end) - is_end == 0)
+    if not keep.any():
+        raise ValueError(f"No trace contains start={start!r}")
+    idx = np.flatnonzero(keep)
+    kg, kact, ktime = group[idx], activity[idx], times[idx]
+    head = np.r_[True, kg[1:] != kg[:-1]]
+    tail = np.r_[kg[1:] != kg[:-1], True]
+    new_state = np.r_[True, kact[1:] != kact[:-1]] | head
+    if repeats == "simultaneous":
+        new_state |= np.r_[True, ktime[1:] != ktime[:-1]]
+    elif repeats == "keep":
+        new_state[:] = True
+    log = raw.iloc[idx[new_state]][COLUMNS + (["_order"] if "_order" in raw else [])].reset_index(drop=True)
+    if "_order" in raw:
+        # Склеенный заход начинается, когда произошли все его записи в момент входа
+        # (например, все анализы одного забора): иначе видимость замеров зависела бы
+        # от порядка строк внутри одной метки времени.
+        run = np.cumsum(new_state) - 1
+        at_entry = ktime == ktime[np.flatnonzero(new_state)][run]
+        order = raw["_order"].to_numpy(float)[idx]
+        log["_order"] = pd.Series(np.where(at_entry, order, -np.inf)).groupby(run).max().to_numpy()
+    ids = case[idx[head]]
+    event = np.zeros(len(ids), dtype=bool)
+    np.logical_or.at(event, np.cumsum(head) - 1, is_end[idx])
+    end = pd.Series(ktime[tail], index=pd.Index(ids))
+    if observation_end is not None:
+        later = observation_end.reindex(end.index)
+        open_ = ~event & later.notna().to_numpy()
+        if open_.any():
+            end[open_] = np.maximum(end[open_].to_numpy(), later[open_].to_numpy())
+    if isinstance(reason, pd.Series):
+        reasons = reason.reindex(end.index).fillna("lost").to_numpy(dtype=object)
+    else:
+        reasons = np.full(len(ids), reason, dtype=object)
+    reasons[event] = ""
+    cases = pd.DataFrame(dict(case_id=ids, entry=ktime[head], end=end.to_numpy(), event=event.astype(int),
+                              reason=reasons, last_state=kact[tail]))
     cases["duration"] = (cases["end"] - cases["entry"]) / DAY
     return log, cases
 
@@ -85,6 +113,8 @@ def intervals(log, cases, min_duration=1 / 1440):
                                  observed=False, reason=open_cases["reason"].to_numpy(),
                                  enter=last.loc[open_cases.index, "timestamp"].array))
     result = pd.concat([completed, censored], ignore_index=True)
+    if "_order" in log:
+        result["_order"] = np.r_[log.loc[nxt.notna(), "_order"], last.loc[open_cases.index, "_order"]]
     result["duration"] = result["duration"].astype(float).clip(lower=min_duration)
     order = {c: i for i, c in enumerate(cases["case_id"])}
     return result.sort_values("case_id", key=lambda s: s.map(order), kind="stable").reset_index(drop=True)
@@ -109,11 +139,3 @@ def censoring_summary(intervals):
             row[f"q_{reason}"] = row[f"n_{reason}"] / n_visits
         rows.append(row)
     return pd.DataFrame(rows)
-
-
-def __getattr__(name):
-    # eventlog imports the preparation functions above; resolve the public alias lazily.
-    if name == 'EventLog':
-        from .eventlog import EventLog
-        return EventLog
-    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

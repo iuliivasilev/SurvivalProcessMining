@@ -60,6 +60,7 @@ FORBID_MODES = ("renormalize", "remove")
 
 def restrict(step, keep):
     """Шаг только с выходами ``keep`` (индексы ``step.dst``): запрещённые рёбра убраны из конкуренции."""
+    from .models.choice import ChoiceEdgeStep
     from .steps import ChoiceThenTimeStep, CompetingStep, EmptyStep, ExponentialStep
     if len(keep) == len(step.dst):
         return step
@@ -73,6 +74,9 @@ def restrict(step, keep):
     if isinstance(step, ChoiceThenTimeStep):
         return ChoiceThenTimeStep([step.dst[j] for j in keep], [step.prior[j] for j in keep],
                                   [step.dists[j] for j in keep], step.elapsed)
+    if isinstance(step, ChoiceEdgeStep):
+        return ChoiceEdgeStep([step.dst[j] for j in keep], step.prior[keep], [step.models[j] for j in keep],
+                              step.z, step.elapsed)
     raise NotImplementedError(f'forbid_mode="remove" does not support step {type(step).__name__}')
 
 
@@ -83,7 +87,18 @@ class Selector(ABC):
     ``forbid`` — запрещённые выходы: состояния (``"Admission"``) и рёбра (``("Examination", "Admission")``).
     ``forbid_mode`` — ``"renormalize"`` (выбор среди оставшихся, время как в модели) или
     ``"remove"`` (ребро убрано из конкуренции, объект ждёт дольше); см. описание модуля.
+    ``features`` — колонки X, которые нужны своему правилу кроме признаков модели (например
+    ``["Age"]``). Встроенные прогнозы и генератор считают только признаки модели и эти колонки; у своего
+    правила без ``features`` считаются все признаки журнала.
     """
+
+    # Значения по умолчанию на уровне класса: подкласс со своим __init__ без super().__init__() работает.
+    features = None
+    time = "sample"
+    forbid = ()
+    forbid_mode = "renormalize"
+    _states = frozenset()
+    _edges = frozenset()
 
     def __init__(self, time="sample", forbid=(), forbid_mode="renormalize"):
         if time not in ("sample", "mean"):
@@ -259,3 +274,23 @@ class BestSelector(_TargetSelector):
 class WorstSelector(_TargetSelector):
     """Выход с наименьшей вероятностью исхода ``target`` (дальше — по закону)."""
     best = False
+
+
+def builtin_rule(selector):
+    """Готовое правило: веса зависят только от закона шага модели (а он — от признаков модели)."""
+    weights = type(selector).weights
+    return weights in (SampleSelector.weights, MostLikelySelector.weights, _TargetSelector.weights) and \
+        type(selector).weight_matrix is Selector.weight_matrix
+
+
+def selector_features(selector, model_features):
+    """Какие признаки журнала считать для модели и правила выбора: признаки модели, у своего правила —
+    плюс его ``features``; если своё правило их не объявило — все (``None``)."""
+    if model_features is None:
+        return None
+    if selector is None or builtin_rule(selector):
+        return list(model_features)
+    extra = getattr(selector, 'features', None)
+    if extra is None:
+        return None
+    return list(dict.fromkeys([*model_features, *extra]))

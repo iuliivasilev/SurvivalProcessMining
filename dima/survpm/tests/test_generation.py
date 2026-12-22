@@ -7,7 +7,7 @@ import survpm
 from survpm import EventLog, LogGenerator
 
 T0 = pd.Timestamp('2025-01-01', tz='UTC')
-DAY = pd.Timedelta(days=1)
+DAY = pd.Timedelta(1, unit='D')
 
 
 class Coin(LogGenerator):
@@ -115,7 +115,7 @@ def test_stream_data_at_gives_one_row_per_object():
     log = log_of(('c42', [('A', 0), ('Admission', 2), ('Admission', 2.5)]))
     log = log.add_measurements(pd.DataFrame(dict(case_id='c42', timestamp=[T0 + 1*DAY, T0 + 2.7*DAY],
                                                  feature='CRP', value=[120., 50.])))
-    X = survpm.DefaultStreamData().at(log.cut(T0 + 3*DAY))
+    X = survpm.streamdata.DefaultStreamData().at(log.cut(T0 + 3*DAY))
     row = X.iloc[0]
     assert list(X.columns[:4]) == ['case_id', 'state', 'elapsed', 'time']
     # наблюдение кончилось на последнем замере (2.7 дня): «сейчас» не позже него
@@ -158,7 +158,7 @@ def test_continuation_from_cut_and_selectors():
 
 
 def test_generated_dynamic_features_are_written_as_measurements():
-    class Fading(survpm.DefaultStreamData):
+    class Fading(survpm.streamdata.DefaultStreamData):
         def at(self, log, **kw):
             X = super().at(log, **kw)
             X['severity'] = 1. / X.history_visits

@@ -14,23 +14,62 @@
 * иначе → :class:`~survpm.steps.CompetingStep` (минимум времён рёбер, численно).
 
 Своя модель переходов целиком — любой объект с ``fit(intervals, network, X)``,
-``predict(X, network=None)`` и ``log_likelihood(intervals, X)`` (протокол :class:`TransitionModel`).
+``predict(X, network=None)`` и ``log_likelihood(intervals, X)`` (базовый класс :class:`TransitionModel`).
 """
 from copy import deepcopy
-from typing import Protocol
+from abc import ABC, abstractmethod
 
 import numpy as np
 import pandas as pd
 
 from ..encoding import FeatureEncoder
-from .edges import AutoEdge, EdgeModel, ExponentialEdge, edge_model
+from .edges import AutoEdge, EdgeModel, ExponentialEdge, edge_model, truncated_loglik
 
 
-class TransitionModel(Protocol):
-    """Модель переходов: обучение по интервалам, закон шага, правдоподобие."""
-    def fit(self, intervals, network, X=None): ...
-    def predict(self, X, network=None): ...
-    def log_likelihood(self, intervals, X=None): ...
+class TransitionModel(ABC):
+    """Модель всех переходов сети — базовый класс. Обязательные методы — :meth:`fit`, :meth:`predict`,
+    :meth:`log_likelihood`. Стандартная реализация — :class:`PerEdge`.
+
+    Контракт:
+
+    * ``fit(intervals, network, X=None) → обученная модель``. ``intervals`` — таблица
+      :meth:`EventLog.intervals <survpm.EventLog.intervals>`: ``case_id, src, dst, enter, duration``
+      (дни, > 0), ``observed`` (False — ожидание оборвано цензурой, ``dst`` пустой). ``X`` — признаки на
+      входе в ``src`` с тем же индексом (или ``None``). Возвращает новый объект, ``self`` не меняет;
+      цензурированные интервалы обязаны входить в правдоподобие как «не ушёл до ``duration``»;
+    * ``predict(X, network=None) → list[StepDistribution]`` — по строке X (``state``, ``elapsed``,
+      признаки) закон шага, как :meth:`StepModel.predict <survpm.StepModel.predict>`; терминал —
+      :class:`~survpm.steps.EmptyStep`; пропущенный признак — не ошибка;
+    * ``log_likelihood(intervals, X=None) → float`` — логарифм правдоподобия с цензурой (для NLL);
+      ``-inf``, если наблюдение невозможно по модели.
+
+    Необязательно: ``describe(src, dst) → str`` (подпись ребра на графе), ``feature_columns``.
+    ``supports_entry = True`` — модель обучается на кусках между замерами (``time_varying=True``):
+    в ``intervals`` есть колонка ``entry`` (дни от входа в ``src`` до начала куска), ``duration`` —
+    длина куска, и вклад куска условный — при условии, что до ``entry`` выхода не было.
+    Проверка: :func:`survpm.testing.check_transition_model`.
+    """
+    supports_entry = False
+
+    @abstractmethod
+    def fit(self, intervals, network, X=None):
+        """Обучение; возвращает обученную модель."""
+
+    @abstractmethod
+    def predict(self, X, network=None):
+        """Список :class:`~survpm.StepDistribution` по строкам X."""
+
+    @abstractmethod
+    def log_likelihood(self, intervals, X=None):
+        """Логарифм правдоподобия интервалов с цензурой."""
+
+
+def _entry(intervals):
+    """Отсечение слева (дни от входа в состояние) у кусков ``time_varying``; None — обычные интервалы."""
+    if 'entry' not in intervals.columns:
+        return None
+    e = intervals['entry'].to_numpy(float)
+    return e if (e > 0).any() else None
 
 
 def _check_intervals(intervals, network, X):
@@ -45,7 +84,7 @@ def _check_intervals(intervals, network, X):
         raise ValueError('X index must match the intervals index')
 
 
-class PerEdge:
+class PerEdge(TransitionModel):
     """Независимые конкурирующие времена: своя :class:`~survpm.EdgeModel` на каждое ребро.
 
     ``edge`` — модель по умолчанию для всех рёбер: имя (``"exponential"``, ``"weibull"``,
@@ -54,9 +93,11 @@ class PerEdge:
     класс или объект EdgeModel (копируется на каждое ребро). После ``fit`` с ``"auto"`` таблица
     выбора всех рёбер — :attr:`selection` (``src, dst, family, k, loglik, aic, bic, chosen``). ``overrides`` — другие модели для
     отдельных рёбер: ``{("A", "B"): "lognormal"}``. ``clip`` и ``log_features`` передаются в
-    :class:`~survpm.FeatureEncoder`. ``fit`` возвращает новую обученную модель; обученные рёбра —
+    :class:`~survpm.encoding.FeatureEncoder`. ``fit`` возвращает новую обученную модель; обученные рёбра —
     словарь :attr:`edges`, подпись ребра — :meth:`describe`.
     """
+
+    supports_entry = True        # рёбра без supports_entry (и не экспоненциальные) — ошибка в fit
 
     def __init__(self, edge='exponential', overrides=None, clip=True, log_features=()):
         self.edge = edge
@@ -91,11 +132,24 @@ class PerEdge:
         durations = intervals.duration.to_numpy(float)
         src, dst = intervals.src.to_numpy(), intervals.dst.to_numpy()
         observed = intervals.observed.to_numpy(bool)
+        entry = _entry(intervals)
         rows, selection = [], []
         for s, d in network.edges[['src', 'dst']].itertuples(index=False, name=None):
             mask = src == s
             events = observed[mask] & (dst[mask] == d)
-            model = result._template(s, d).fit(durations[mask], events.astype(float), Z[mask])
+            template = result._template(s, d)
+            if entry is None:
+                model = template.fit(durations[mask], events.astype(float), Z[mask])
+            elif getattr(template, 'supports_entry', False):
+                e = entry[mask]
+                model = template.fit(e + durations[mask], events.astype(float), Z[mask], entry=e)
+            elif getattr(template, 'exponential', False):
+                model = template.fit(durations[mask], events.astype(float), Z[mask])   # без памяти
+            else:
+                raise NotImplementedError(
+                    f'{type(template).__name__} on edge {s} -> {d} cannot be fitted on pieces between '
+                    'measurements (time_varying=True): it needs left truncation. Declare '
+                    'supports_entry = True and accept fit(..., entry=...), or use time_varying=False.')
             if isinstance(model, AutoEdge):          # "auto": в edges — сама выбранная модель
                 selection.append(model.table.assign(src=s, dst=d))
                 model = model.best
@@ -204,11 +258,23 @@ class PerEdge:
             return -np.inf
         Z = self.encode(X) if X is not None else np.empty((len(intervals), 0))
         durations = intervals.duration.to_numpy(float)
+        entry = _entry(intervals)
         value = 0.
         for (s, d), model in self.edges.items():
             mask = src == s
-            if mask.any():
-                value += model.log_likelihood(durations[mask], observed[mask] & (dst[mask] == d), Z[mask])
+            if mask.any() and entry is None:
+                times = durations[mask]
+                if model.discrete:
+                    # При равенстве времён побеждает первое ребро (CompetingStep.sample).
+                    # Проигравшее более позднее ребро могло сработать в тот же момент.
+                    exits = self._out(s)
+                    earlier = observed[mask] & np.isin(dst[mask], exits[:exits.index(d)])
+                    times[earlier] = np.nextafter(times[earlier], -np.inf)
+                value += model.log_likelihood(times, observed[mask] & (dst[mask] == d), Z[mask])
+            elif mask.any():                     # куски между замерами: условно на дожитие до entry
+                e = entry[mask]
+                value += truncated_loglik(model, e + durations[mask], observed[mask] & (dst[mask] == d),
+                                          Z[mask], e)
             if value == -np.inf:
                 return -np.inf
         return float(value)
@@ -226,7 +292,8 @@ class PerEdge:
     @property
     def rates(self):
         """Базовые интенсивности экспоненциальных рёбер ``{(src, dst): λ}`` (при z = 0)."""
-        return {e: m.base for e, m in self.edges.items() if m.exponential}
+        k = len(self.encoder.names_) if self.encoder is not None else 0
+        return {e: float(m.rate(np.zeros((1, k)))[0]) for e, m in self.edges.items() if m.exponential}
 
     @property
     def coefficients(self):
@@ -289,9 +356,9 @@ class ExponentialTransitionModel(PerEdge):
 
 
 def register_transition_model(name, factory):
-    """Своя модель переходов целиком по имени (тот же реестр, что у :func:`~survpm.register_model`)."""
-    from .edges import register_model
-    register_model(name, factory)
+    """Своя модель переходов целиком по имени (тот же реестр, что у :func:`~survpm.register_edge_model`)."""
+    from .edges import register_edge_model
+    register_edge_model(name, factory)
 
 
 def create_transition_model(name, **kwargs):

@@ -7,7 +7,7 @@ import survpm
 from survpm import Forecaster, GridForecaster, MarkovForecaster, SimulationForecaster
 
 T0 = pd.Timestamp('2025-01-01', tz='UTC')
-DAY = pd.Timedelta(days=1)
+DAY = pd.Timedelta(1, unit='D')
 NO_MEASUREMENTS = pd.DataFrame(columns=['case_id', 'timestamp', 'feature', 'value'])
 
 
@@ -169,7 +169,7 @@ def test_features_are_cut_and_elapsed_conditions_the_forecast():
                           pd.DataFrame([('one', T0, 'x', 1.), ('one', T0 + 20*DAY, 'x', 99.)],
                                        columns=['case_id', 'timestamp', 'feature', 'value']))
     now = log.cut(T0 + 5*DAY)
-    X = survpm.DefaultStreamData().at(now)
+    X = survpm.streamdata.DefaultStreamData().at(now)
     assert X.x.iloc[0] == 1. and X.elapsed.iloc[0] == 5.
     table = SimulationForecaster(model, n_paths=10000, seed=2).survival(now, [0., 1.])
     assert table.survival.iloc[0] == 1.

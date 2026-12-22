@@ -16,11 +16,12 @@
 """
 from abc import ABC, abstractmethod
 
+import numpy as np
 import pandas as pd
 
 from .models.features import DefaultHistoryFeatures, timestamp
 
-DAY = pd.Timedelta(days=1)
+DAY = pd.Timedelta(1, unit='D')
 RESERVED = ("case_id", "state", "elapsed", "time")
 
 
@@ -54,9 +55,13 @@ class StreamData(ABC):
     """Признаки к моменту «сейчас». Обязательный метод — :meth:`at`.
 
     ``derived`` — колонки, которые считаются по истории и не пишутся генератором в журнал
-    как замеры (например, число посещений состояния).
+    как замеры (например, число посещений состояния). ``hidden`` — истина (скрытое состояние,
+    профиль): модель шага видит её в X, генератор пишет её в ``SimulationResult.truth``, но не в
+    журнал. Прежние значения истины объекта доступны в ``log.truth`` (таблица ``case_id, timestamp,
+    name, value``), если ``at`` вызывает генератор.
     """
     derived = ()
+    hidden = ()
 
     @abstractmethod
     def at(self, log, **kw):
@@ -78,14 +83,35 @@ class DefaultStreamData(StreamData):
     ``at`` — на какой момент брать замеры: ``"entry"`` (по умолчанию, вход в текущее состояние)
     или ``"now"`` (последние замеры не позже «сейчас»; так обучена модель с
     ``fit(..., time_varying=True)``, и прогноз/генерация выбирают это сами).
+
+    ``features`` — какие признаки журнала считать (имена колонок X, например признаки модели);
+    ``None`` — все. Генератор и прогноз передают признаки модели: на журнале с десятками замеров
+    это в разы быстрее.
     """
     derived = ("history_visits", "history_elapsed_days")
 
-    def __init__(self, history_features=None, at="entry"):
+    def __init__(self, history_features=None, at="entry", features=None):
         if at not in ("entry", "now"):
             raise ValueError('at: "entry" or "now"')
         self.history_features = history_features
         self.at_moment = at
+        self.features = None if features is None else list(features)
+
+    def _log_features(self, log):
+        """Имена признаков журнала для ``values_at``: из колонок X вида ``f``, ``f_age``, ``f_n``."""
+        wanted = getattr(self, "features", None)
+        if wanted is None:
+            return None
+        names = set(log.static) | set(log.dynamic)
+        out = set()
+        for column in wanted:
+            if column in names:
+                out.add(column)
+            else:
+                stem = column.rsplit("_", 1)[0]
+                if stem in names and column.endswith(("_age", "_n")):
+                    out.add(stem)
+        return out
 
     def at(self, log, **kw):
         current = self.current(log)
@@ -93,13 +119,24 @@ class DefaultStreamData(StreamData):
         if builder is None or type(builder) is DefaultHistoryFeatures:
             from .features import values_at
             moment = current.time if getattr(self, "at_moment", "entry") == "now" else current.entered
-            X = values_at(current[["case_id"]].assign(time=moment), log)
+            X = values_at(current[["case_id"]].assign(time=moment), log, self._log_features(log))
             X["history_visits"] = current.visits.to_numpy()
             X["history_elapsed_days"] = current.since_start.to_numpy()
         else:
-            rows = [builder.transform(observed_history(log, c, t), c, t)["X"]
-                    for c, t in zip(current.case_id, current.time)]
-            X = pd.DataFrame(rows, index=current.index)
+            moment = current.time if getattr(self, "at_moment", "entry") == "now" else current.entered
+            fast = getattr(builder, "transform_current", None)
+            X = fast(log, current, moment) if fast is not None else None
+            if X is None:                       # свой transform: по одному объекту
+                rows = [builder.transform(observed_history(log, c, t), c, t)["X"]
+                        for c, t in zip(current.case_id, current.time)]
+                X = pd.DataFrame(rows, index=current.index)
+            if getattr(self, "at_moment", "entry") == "now":
+                # Замеры журнала берутся на «сейчас» при любом построителе истории: построитель
+                # отвечает за свои признаки, момент замеров задаёт StreamData.
+                from .features import values_at
+                measured = values_at(current[["case_id"]].assign(time=current.time), log, self._log_features(log))
+                measured.index = X.index
+                X = X.drop(columns=[c for c in measured.columns if c in X]).join(measured)
         X = pd.concat([current[list(RESERVED)], X.drop(columns=[c for c in RESERVED if c in X])], axis=1)
         return X.reset_index(drop=True)
 
@@ -107,19 +144,33 @@ class DefaultStreamData(StreamData):
     def current(log):
         """``case_id, state, elapsed, time, entered, visits, since_start`` по объектам журнала."""
         now = log.now
-        events = log.events.sort_values("timestamp", kind="stable")
-        events = events.loc[events.timestamp <= events.case_id.map(now)]
+        events = log.events
+        empty = pd.DataFrame(columns=["case_id", *RESERVED[1:], "entered", "visits", "since_start"])
         if events.empty:
-            return pd.DataFrame(columns=["case_id", *RESERVED[1:], "entered", "visits", "since_start"])
-        last = events.groupby("case_id", sort=False).tail(1).set_index("case_id")
-        first = events.groupby("case_id", sort=False).timestamp.min()
-        visits = (events.merge(last.activity.rename("current"), left_on="case_id", right_index=True)
-                  .query("activity == current").groupby("case_id").size())
-        ids = [c for c in log.case_ids if c in last.index]
-        last = last.loc[ids]
-        time = now.reindex(ids)
-        return pd.DataFrame(dict(case_id=ids, state=last.activity.to_numpy(),
-                                 elapsed=((time.to_numpy() - last.timestamp.to_numpy()) / DAY).astype(float),
-                                 time=time.to_numpy(), entered=last.timestamp.to_numpy(),
-                                 visits=visits.reindex(ids).to_numpy(),
-                                 since_start=((last.timestamp - first.reindex(ids)) / DAY).to_numpy(float)))
+            return empty
+        # Векторно (вызывается на каждом шаге генерации): коды объектов в порядке первого появления,
+        # затем устойчивая сортировка по (объект, время) — последнее событие объекта = текущее состояние.
+        codes, uniques = pd.factorize(events.case_id, sort=False)
+        keep = (events.timestamp <= events.case_id.map(now)).to_numpy()
+        if not keep.any():
+            return empty
+        stamps = events.timestamp.array
+        order = np.lexsort((np.asarray(stamps.asi8 if hasattr(stamps, "asi8") else stamps)[keep], codes[keep]))
+        rows = np.flatnonzero(keep)[order]
+        group = codes[rows]
+        tail = np.r_[group[1:] != group[:-1], True]
+        head = np.r_[True, group[:-1] != group[1:]]
+        activity = events.activity.to_numpy()[rows]
+        last_rows = rows[tail]
+        segment = np.cumsum(head) - 1
+        current = activity[tail][segment]
+        visits = np.bincount(segment, weights=(activity == current)).astype(int)
+        ids = list(uniques[group[tail]])
+        entered = events.timestamp.iloc[last_rows].reset_index(drop=True)
+        first = events.timestamp.iloc[rows[head]].reset_index(drop=True)
+        time = now.reindex(ids).reset_index(drop=True)
+        return pd.DataFrame(dict(case_id=ids, state=events.activity.to_numpy()[last_rows],
+                                 elapsed=((time - entered) / DAY).to_numpy(float),
+                                 time=time.to_numpy(), entered=entered.to_numpy(),
+                                 visits=visits,
+                                 since_start=((entered - first) / DAY).to_numpy(float)))

@@ -11,6 +11,7 @@ from .log import prepare, intervals
 from .models.edges import EdgeModel, ParametricEdge
 from .models.transitions import ExponentialTransitionModel, PerEdge
 from .models.features import DefaultHistoryFeatures
+from .steps import StepModel
 
 
 def entry_features(log, events, iv, builder, columns):
@@ -39,6 +40,9 @@ def entry_features(log, events, iv, builder, columns):
         positions[row.case_id] = pos+1
         case_measures = measurements.get(row.case_id, empty)
         measures = case_measures.loc[case_measures.timestamp <= row.enter]
+        if '_order' in measures and '_order' in prefix:
+            measures = measures.loc[(measures.timestamp < row.enter) |
+                                    (measures['_order'].fillna(-1) <= prefix['_order'].iloc[-1])]
         view = EventLog(prefix, log.cases.reindex([row.case_id]), measures,
                         pd.Series({row.case_id: row.enter}))
         rows.append(builder.transform(view, row.case_id, row.enter)['X'])
@@ -67,7 +71,8 @@ def time_varying_pieces(log, iv, X):
     frame = pd.DataFrame(dict(case_id=pieces.case_id, src=pieces.src, dst=pieces.dst,
                               duration=(pieces.t1 - pieces.t0).astype(float).clip(lower=min_duration),
                               observed=pieces.observed.astype(bool), reason=pieces.reason,
-                              enter=pieces.start, interval=pieces.interval))
+                              enter=pieces.start, interval=pieces.interval,
+                              entry=pieces.t0.astype(float).to_numpy()))
     return frame, X_pieces
 
 
@@ -98,7 +103,7 @@ def _transitions(spec):
     return spec
 
 
-class ProcessModel:
+class ProcessModel(StepModel):
     """Сеть + модель переходов + признаки истории.
 
     ``network=None`` — сеть строится в :meth:`fit` как DFG по журналу (``starts``/``terminals``
@@ -107,7 +112,7 @@ class ProcessModel:
     (:class:`~survpm.PerEdge`); или своя модель с ``fit/predict/log_likelihood``.
 
     После ``fit``: закон шага (:meth:`predict`), таблица рёбер (:meth:`edges_table`), NLL
-    (:meth:`nll`), метрики (:meth:`metrics`), сеть Петри (:meth:`to_pm4py`), рисунки
+    (:meth:`nll`), прогноз (:meth:`forecaster`), оценка (:meth:`evaluate`), сеть Петри (:meth:`to_pm4py`), рисунки
     (:meth:`plot`), сохранение (:meth:`save`/:meth:`load`).
     """
     def __init__(self, network=None, transitions=None, history_features=None):
@@ -121,8 +126,13 @@ class ProcessModel:
         ``features`` — признаки на входе в состояние (колонки журнала и истории);
         ``use_censoring=False`` — наивная оценка только по завершённым ожиданиям;
         ``time_varying=True`` — замеры меняются и внутри пребывания в состоянии: интервал режется
-        в моменты замеров, у каждого куска свои признаки (только экспоненциальные рёбра; прогноз
-        и генерация тогда берут последние замеры на «сейчас»).
+        в моменты замеров, у каждого куска свои признаки; вклад куска условный (отсечение слева: до
+        начала куска выхода не было), поэтому годятся и неэкспоненциальные рёбра с
+        ``supports_entry`` (все готовые семейства); прогноз и генерация тогда берут последние
+        замеры на «сейчас».
+
+        Контракт: исходная модель не меняется; ``transitions`` и ``history_features`` обучаются на
+        глубоких копиях, поэтому повторные вызовы ``fit`` независимы.
         """
         if self.network is None:
             if not isinstance(log, EventLog):
@@ -141,7 +151,9 @@ class ProcessModel:
                                  pd.DataFrame(columns=['case_id', 'timestamp', 'feature', 'value']),
                                  observation=cases[['case_id', 'end', 'event', 'reason']],
                                  rules=dict(starts=self.network.starts, terminals=self.network.terminals))
-        builder = self.history_features.fit(train_log)
+        # Компоненты обучаются на независимых копиях: своя модель, которая меняет self в fit,
+        # не переносит состояние между вызовами (например, между фолдами кросс-валидации).
+        builder = deepcopy(self.history_features).fit(train_log)
         X = None
         if features:
             if not isinstance(log, EventLog):
@@ -149,6 +161,10 @@ class ProcessModel:
             X = entry_features(train_log, events, iv, builder, features)
         if time_varying and not features:
             raise ValueError('time_varying=True requires features: pass features=[...]')
+        if (time_varying and not getattr(self.transitions, 'supports_entry', False)
+                and not getattr(self.transitions, 'exponential', False)):
+            raise NotImplementedError(f'{type(self.transitions).__name__} does not support time_varying=True: '
+                                      'it needs left-truncated pieces (supports_entry = True)')
         if not use_censoring:
             iv = iv.loc[iv.observed]
             X = X.loc[iv.index] if X is not None else None
@@ -161,10 +177,7 @@ class ProcessModel:
         result.features_at = 'now' if time_varying else 'entry'
         result.history_features = builder
         data, X_fit = (time_varying_pieces(train_log, iv, X) if time_varying else (iv, X))
-        result.transitions = self.transitions.fit(data, self.network, X_fit)
-        if time_varying and not result.exponential:
-            raise NotImplementedError('time_varying=True is supported only for exponential edges: '
-                                      'other families would need left truncation of the pieces')
+        result.transitions = deepcopy(self.transitions).fit(data, self.network, X_fit)
         return result
 
     @property
@@ -286,17 +299,46 @@ class ProcessModel:
         """Все рёбра экспоненциальные: доступен точный :class:`~survpm.MarkovForecaster`."""
         return bool(getattr(self.transitions, 'exponential', False))
 
-    def default_forecaster(self, **kw):
-        """Подходящий прогноз: Markov для экспоненциальных рёбер, иначе Grid."""
-        from .forecasting import GridForecaster, MarkovForecaster
+    @property
+    def history_features_used(self):
+        """Признаки модели, которые меняются после каждого перехода (их пересчитывают на входе в
+        новое состояние): признаки истории (``history_visits``, ``history_elapsed_days``, свои
+        построителя истории) и возраст замеров ``*_age``. Статические признаки и значения замеров
+        сюда не входят: формульные прогнозы считают их неизменными после «сейчас»."""
+        columns = list(getattr(self, 'feature_columns', None) or [])
+        log = getattr(self, 'train_log', None)
+        if log is None and '_history_features_used' in self.__dict__:
+            return list(self._history_features_used)    # модель без данных (save(keep_data=False))
+        static = set(log.static) if log is not None else set()
+        dynamic = set(log.dynamic) if log is not None else set()
+        fixed = static | dynamic | {f'{d}_n' for d in dynamic}
+        if log is None:     # модель без обучающих данных: по именам
+            return [c for c in columns if c.startswith('history_') or c.endswith('_age')]
+        return [c for c in columns if c not in fixed]
+
+    def forecaster(self, **kw):
+        """Подходящий прогноз: Markov для экспоненциальных рёбер, иначе Grid.
+
+        Если модель использует признаки, меняющиеся после переходов (:attr:`history_features_used`),
+        формульные прогнозы их «замораживают» и ошибаются; тогда возвращается
+        :class:`~survpm.SimulationForecaster` (``n_paths`` по умолчанию 200, ``seed`` 0), который
+        пересчитывает признаки на каждом шаге пути.
+        """
+        from .forecasting import GridForecaster, MarkovForecaster, SimulationForecaster
+        if self.history_features_used:
+            kw.setdefault('n_paths', 200)
+            kw.setdefault('seed', 0)
+            return SimulationForecaster(self, **kw)
         return (MarkovForecaster if self.exponential else GridForecaster)(self, **kw)
 
     # --- таблицы --------------------------------------------------------------------------------
-    def edges_table(self):
+    def edges_table(self, selector=None):
         """Рёбра: модель (``model``), счётчики обучения, ``rate`` (у экспоненты), ``p`` и ``mean_days``.
 
         ``p`` — вероятность выхода по ребру, ``mean_days`` — среднее время ожидания при уходе по
         нему; обе для «среднего» объекта (закодированные признаки = 0), с конкуренцией рёбер.
+        ``selector`` — правило выбора (:class:`~survpm.Selector`): ``p`` и ``mean_days`` с учётом
+        правила и его запретов; у запрещённого ребра ``p = 0``.
         """
         training = getattr(self, 'training_intervals', None)
         diagnostics = getattr(self.transitions, 'diagnostics', None)
@@ -307,6 +349,10 @@ class ProcessModel:
         for src in self.network.edges.src.drop_duplicates():
             step = self._baseline(src)
             p = dict(zip(step.dst, step.p))
+            if selector is not None:
+                X = pd.DataFrame([dict(case_id=src, state=src, elapsed=0.)])
+                step, = selector.transform(X, [step])
+                p = dict(zip(step.dst, selector.weight_matrix(X, [step], model=self)[0]))
             group = training.loc[training.src == src] if training is not None else None
             for dst in self.network.outgoing(src):
                 model = edges.get((src, dst))
@@ -317,7 +363,7 @@ class ProcessModel:
                 visits = len(group) if group is not None else int(stored.get('n_visits', 0))
                 rows.append(dict(src=src, dst=dst, model=model.describe() if model is not None else '',
                                  n_completed=completed, n_visits=visits,
-                                 rate=model.base if getattr(model, 'exponential', False) else np.nan,
+                                 rate=float(step.rates[j]) if step.rates is not None and j is not None else np.nan,
                                  p=float(p.get(dst, 0.)),
                                  mean_days=step.mean_time(j) if j is not None and p.get(dst, 0) > 0 else np.inf))
         return pd.DataFrame(rows, columns=['src', 'dst', 'model', 'n_completed', 'n_visits', 'rate', 'p', 'mean_days'])
@@ -398,15 +444,6 @@ class ProcessModel:
                     nll_per_interval=value / n_intervals if len(kept) else np.nan,
                     nll_per_trace=value / kept.case_id.nunique() if len(kept) else np.nan)
 
-    def metrics(self, test, metrics='all', **kw):
-        """Метрики на журнале ``test``: длинная таблица ``level, model, metric, value``.
-
-        ``metrics`` — ``"all"``, группа (``"survival"``, ``"net"``, ``"log"``) или имена;
-        см. :func:`survpm.evaluate`.
-        """
-        from .metrics.api import evaluate
-        return evaluate(self, test, metrics, **kw)
-
     # --- сеть Петри и автомат -------------------------------------------------------------------
     def _train_intervals(self, train=None):
         train = train if train is not None else getattr(self, 'train_log', None)
@@ -458,7 +495,10 @@ class ProcessModel:
 
     # --- рисунки и сохранение ---------------------------------------------------------------------
     def plot(self, kind='network', visualizer=None, **kwargs):
-        """Рисунок модели: ``kind="network"`` (сеть с p и моделью ребра) или ``"petri"`` (сеть Петри с CENS)."""
+        """Рисунок модели: ``kind="network"`` (сеть с p и моделью ребра) или ``"petri"`` (сеть Петри с CENS).
+
+        ``plot(selector=rule)`` — сеть с правилом выбора: запрещённые переходы пунктиром, вероятности
+        и средние времена пересчитаны (:meth:`edges_table`)."""
         if visualizer is None:
             from .viz import GraphvizVisualizer
             visualizer = GraphvizVisualizer()
@@ -482,6 +522,8 @@ class ProcessModel:
             transitions._cache = {}
         model.transitions = transitions
         model._fitted = self.fitted
+        # что меняется после переходов, известно только по обучающему журналу: запомнить до удаления
+        model._history_features_used = list(self.history_features_used)
         return model
 
     def save(self, path, keep_data=True):

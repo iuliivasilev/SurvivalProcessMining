@@ -31,7 +31,8 @@ from scipy import stats
 from scipy.optimize import brentq, minimize
 
 __all__ = ["EdgeModel", "ExponentialEdge", "ParametricEdge", "WeibullEdge", "LognormalEdge",
-           "GammaEdge", "LogLogisticEdge", "AutoEdge", "edge_model", "register_edge_model", "register_model", "n_params", "n_rows"]
+           "GammaEdge", "LogLogisticEdge", "AutoEdge", "edge_model", "register_edge_model", "register_model", "n_params", "n_rows",
+           "truncated_loglik"]
 
 
 def n_rows(Z):
@@ -57,6 +58,14 @@ class EdgeModel(ABC):
     точный экспоненциальный и доступен :class:`~survpm.MarkovForecaster`.
     """
     exponential = False
+    #: ``fit`` принимает ``weights`` (веса наблюдений; нужны EM, например :class:`~survpm.ChoiceThenTimeTransitions`).
+    supports_weights = False
+    #: Ступенчатая S(t) (Каплан–Майер, деревья): правдоподобие по скачкам S(t−) − S(t), а не по плотности.
+    discrete = False
+    #: ``fit`` принимает ``entry`` — отсечение слева: наблюдение начинается в ``entry`` дней от входа в
+    #: состояние, ``durations`` — тоже от входа (вклад условный: log L(t) − log S(entry)). Нужно для
+    #: ``fit(..., time_varying=True)`` с неэкспоненциальными рёбрами: куски между замерами.
+    supports_entry = False
 
     @abstractmethod
     def fit(self, durations, events, Z=None, **kw):
@@ -70,10 +79,32 @@ class EdgeModel(ABC):
         """Короткая подпись ребра (на графе и в ``edges_table``)."""
         return type(self).__name__
 
+    def rate(self, Z=None):
+        """Интенсивность λ(z) для каждой строки Z — только при ``exponential = True``.
+
+        По умолчанию из :meth:`survival`: λ = −log S(1 | z). Переопределите, если есть формула.
+        """
+        if not self.exponential:
+            raise NotImplementedError("rate() exists only for exponential edges (exponential = True)")
+        S = np.asarray(self.survival(np.array([1.]), Z), float)[:, 0]
+        return -np.log(np.clip(S, 1e-300, 1.))
+
     def __repr__(self):
         return f"{type(self).__name__}({self.describe()})"
 
     # --- по умолчанию численно; переопределите, если есть формула --------------------------
+    def evaluate(self, durations, events, Z=None, entry=None, train=None, metrics=('nll', 'survival'),
+                 horizons=None, n_grid=200, label='model'):
+        """Качество модели ребра на отложенных наблюдениях ``durations`` (дни от входа), ``events``
+        (1 — ушёл по этому ребру, 0 — цензура или ушёл по другому), признаках ``Z``.
+
+        ``nll_per_interval`` — −log L с цензурой на наблюдение (``entry`` — отсечение слева: вклад
+        условный на дожитие до ``entry``); метрики ``survival`` — по S(t | z) от входа (с ``entry``
+        не считаются: нужны условные кривые). ``train`` — пара ``(durations, events)`` обучения
+        для IPCW; ``horizons`` — горизонты оценки."""
+        from ..metrics.evaluation import edge_evaluate
+        return edge_evaluate(self, durations, events, Z, entry, train, metrics, horizons, n_grid, label)
+
     def survival_at(self, t, Z=None):
         """S(t_i | z_i) для пар (время, строка): вектор длины ``len(t)``."""
         t = np.asarray(t, float)
@@ -83,9 +114,31 @@ class EdgeModel(ABC):
         return np.array([self.survival(np.array([ti]), Z[i:i + 1])[0, 0] for i, ti in enumerate(t)])
 
     def log_likelihood(self, durations, events, Z=None):
-        """Σ [δ log h(t) − H(t)]: вклад ребра в правдоподобие с цензурой."""
+        """Вклад ребра в правдоподобие с цензурой.
+
+        Непрерывная модель: Σ [δ log h(t) − H(t)], h — численно по :meth:`survival_at`.
+        ``discrete = True``: Σ_событий log(S(t−) − S(t)) + Σ_цензур log S(t). У ступенчатой модели
+        время события, где S не прыгает (например, не встречавшееся в обучении), даёт −inf: это
+        честный ответ для KM; для конечного NLL нужна сглаженная модель. NLL ступенчатой модели — по
+        вероятностям, а не по плотности, поэтому его нельзя сравнивать с NLL непрерывных моделей.
+        """
         t = np.asarray(durations, float)
         d = np.asarray(events, bool)
+        if self.discrete:
+            Zc = None if Z is None else _design(Z, len(t))[~d]
+            value = np.log(np.clip(self.survival_at(t[~d], Zc), 1e-300, 1)).sum() if (~d).any() else 0.
+            if d.any():
+                Zd = None if Z is None else _design(Z, len(t))[d]
+                before = self.survival_at(np.maximum(np.nextafter(t[d], -np.inf), 0.), Zd)
+                jump = before - self.survival_at(t[d], Zd)
+                if (jump <= 0).any():
+                    import warnings
+                    warnings.warn(f'{type(self).__name__}: S(t) has no jump at some event times (e.g. times not seen '
+                                  'in training), log-likelihood is -inf. Use a smoothed model for a finite NLL.',
+                                  UserWarning, stacklevel=2)
+                    return -np.inf
+                value += np.log(jump).sum()
+            return float(value)
         S = np.clip(self.survival_at(t, Z), 1e-300, 1)
         value = np.log(S).sum()
         if d.any():
@@ -95,6 +148,10 @@ class EdgeModel(ABC):
             hi = np.clip(self.survival_at(t[d] + eps, Zd), 1e-300, 1)
             h = (np.log(lo) - np.log(hi)) / (t[d] + eps - np.maximum(t[d] - eps, 0))
             if (h <= 0).any():
+                import warnings
+                warnings.warn(f'{type(self).__name__}: hazard is zero at some event times, log-likelihood is -inf. '
+                              'For a step survival function (Kaplan-Meier, trees) set discrete = True.',
+                              UserWarning, stacklevel=2)
                 return -np.inf
             value += np.log(h).sum()
         return float(value)
@@ -125,6 +182,8 @@ class ExponentialEdge(EdgeModel):
     Без признаков λ = (число переходов по ребру) / (суммарное время в состоянии).
     """
     exponential = True
+    supports_weights = True
+    supports_entry = True
 
     def __init__(self, l2=1., rate=None):
         if l2 < 0:
@@ -134,24 +193,32 @@ class ExponentialEdge(EdgeModel):
         self.l2 = l2
         self.base, self.coef = (None if rate is None else float(rate)), np.zeros(0)
 
-    def fit(self, durations, events, Z=None, **kw):
+    def fit(self, durations, events, Z=None, weights=None, entry=None, **kw):
         t, y = np.asarray(durations, float), np.asarray(events, float)
+        if entry is not None:                    # без памяти: важна только экспозиция stop − entry
+            t = t - np.asarray(entry, float)
+        w = np.ones(len(t)) if weights is None else np.asarray(weights, float)
         Z = _design(Z, len(t))
-        rate = y.sum() / t.sum() if len(t) and t.sum() > 0 else 0.
+        rate = (w * y).sum() / (w * t).sum() if len(t) and (w * t).sum() > 0 else 0.
         coef = np.zeros(Z.shape[1])
         if len(coef) and rate > 0:
             A = np.column_stack([np.ones(len(Z)), Z])
+            # Деление на число событий: без него при больших градиентах L-BFGS-B может остановиться в
+            # начальной точке и сообщить об успехе (все β = 0, признаки молча не учтены).
+            scale = max(float((w * y).sum()), 1.)
 
             def objective(b):
                 eta = A @ b
-                exposure = t * np.exp(eta)
-                value = (exposure - y * eta).sum() + self.l2 * np.square(b[1:]).sum()
-                grad = A.T @ (exposure - y)
+                with np.errstate(over="ignore"):
+                    exposure = t * np.exp(eta)
+                    value = (w * (exposure - y * eta)).sum() + self.l2 * np.square(b[1:]).sum()
+                    grad = A.T @ (w * (exposure - y))
                 grad[1:] += 2 * self.l2 * b[1:]
-                return value, grad
+                return value / scale, grad / scale
             fit = minimize(objective, np.r_[np.log(rate), coef], jac=True, method="L-BFGS-B",
-                           bounds=[(-30., 30.)] * (len(coef) + 1))
-            if not fit.success:
+                           bounds=[(-30., 30.)] * (len(coef) + 1), options=dict(maxiter=5000, maxfun=10000))
+            inside = np.abs(fit.x) < 30.                      # на границе градиент не обязан быть нулём
+            if not fit.success or np.abs(objective(fit.x)[1][inside]).max(initial=0.) > 1e-2:
                 raise ValueError(f"Failed to estimate the rate: {fit.message}")
             rate, coef = float(np.exp(fit.x[0])), fit.x[1:]
         self.base, self.coef = float(rate), coef
@@ -200,6 +267,8 @@ class ParametricEdge(EdgeModel):
     FAMILIES = {"weibull": (stats.weibull_min, "k"), "lognormal": (stats.lognorm, "σ"),
                 "gamma": (stats.gamma, "a"), "loglogistic": (stats.fisk, "k")}
     family = None
+    supports_weights = True
+    supports_entry = True
 
     def __init__(self, family=None, l2=1.):
         family = family or self.family
@@ -214,12 +283,15 @@ class ParametricEdge(EdgeModel):
         eta = self.intercept + (Z @ self.coef if Z.shape[1] and len(self.coef) else 0.)
         return np.exp(np.clip(eta, -60, 60)) * np.ones(len(Z))
 
-    def fit(self, durations, events, Z=None, **kw):
+    def fit(self, durations, events, Z=None, weights=None, entry=None, **kw):
         t, d = np.asarray(durations, float), np.asarray(events, bool)
+        w = np.ones(len(t)) if weights is None else np.asarray(weights, float)
+        e = np.zeros(len(t)) if entry is None else np.asarray(entry, float)
+        late = e > 0
         Z = _design(Z, len(t))
         k = Z.shape[1]
         self.coef = np.zeros(k)
-        if not d.any():
+        if not (d & (w > 0)).any():
             self.never, self.shape, self.intercept = True, 1., 0.
             return self
         self.never = False
@@ -228,11 +300,13 @@ class ParametricEdge(EdgeModel):
             shape = np.exp(np.clip(theta[0], -5, 5))
             eta = theta[1] + (Z @ theta[2:] if k else 0.)
             scale = np.exp(np.clip(eta, -60, 60))
-            value = -(self.dist.logpdf(t[d], shape, scale=scale[d] if k else scale).sum()
-                      + self.dist.logsf(t[~d], shape, scale=scale[~d] if k else scale).sum())
+            value = -((w[d] * self.dist.logpdf(t[d], shape, scale=scale[d] if k else scale)).sum()
+                      + (w[~d] * self.dist.logsf(t[~d], shape, scale=scale[~d] if k else scale)).sum())
+            if late.any():                       # отсечение слева: при условии, что дожил до entry
+                value += (w[late] * self.dist.logsf(e[late], shape, scale=scale[late] if k else scale)).sum()
             return value + self.l2 * np.square(theta[2:]).sum() if np.isfinite(value) else 1e300
         # старт: форма 1, масштаб — среднее время экспоненты с цензурой (Σ длительностей / число событий)
-        start = np.r_[0., np.log(t.sum() / d.sum()), np.zeros(k)]
+        start = np.r_[0., np.log((w * (t - e)).sum() / (w * d).sum()), np.zeros(k)]
         with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
             fit = minimize(nll, start, method="L-BFGS-B")
             if not fit.success:
@@ -293,10 +367,12 @@ class LognormalEdge(ParametricEdge):
 
 
 class GammaEdge(ParametricEdge):
+    """Гамма-распределение времени ребра (форма и масштаб; признаки — множитель масштаба)."""
     family = "gamma"
 
 
 class LogLogisticEdge(ParametricEdge):
+    """Лог-логистическое распределение времени ребра (форма и масштаб; признаки — множитель масштаба)."""
     family = "loglogistic"
 
 
@@ -315,6 +391,20 @@ def n_params(model):
     return (1 if model.exponential else 2) + k
 
 
+def truncated_loglik(model, durations, events, Z=None, entry=None):
+    """log L ребра с отсечением слева: ``log_likelihood(durations) − Σ log S(entry | z)`` по строкам с
+    ``entry > 0`` (``durations`` и ``entry`` — дни от входа в состояние)."""
+    value = float(model.log_likelihood(durations, events, Z))
+    if entry is None or not np.isfinite(value):
+        return value
+    e = np.asarray(entry, float)
+    late = e > 0
+    if late.any():
+        Zl = None if Z is None or _design(Z).shape[1] == 0 else _design(Z, len(e))[late]
+        value -= float(np.log(np.clip(model.survival_at(e[late], Zl), 1e-300, 1)).sum())
+    return value
+
+
 class AutoEdge(EdgeModel):
     """Своё семейство на каждом ребре: обучает все ``candidates`` и берёт лучшее по AIC (или BIC).
 
@@ -330,6 +420,7 @@ class AutoEdge(EdgeModel):
     В :class:`~survpm.PerEdge` в ``edges[(s, d)]`` кладётся сама выбранная модель, а таблицы
     всех рёбер собираются в ``PerEdge.selection``.
     """
+    supports_entry = True        # кандидаты — готовые семейства, все принимают entry
     DEFAULT = ("exponential", "weibull", "lognormal", "gamma", "loglogistic")
 
     def __init__(self, candidates=DEFAULT, criterion="aic", l2=1.):
@@ -366,7 +457,7 @@ class AutoEdge(EdgeModel):
             try:
                 with np.errstate(all="ignore"):
                     model = model.fit(t, d, Z, **kw)
-                    loglik = float(model.log_likelihood(t, d, Z))
+                    loglik = truncated_loglik(model, t, d, Z, kw.get('entry'))
             except (ValueError, FloatingPointError, np.linalg.LinAlgError):
                 continue
             if not np.isfinite(loglik):
@@ -423,7 +514,7 @@ _EDGE_MODELS = {"exponential": ExponentialEdge, "weibull": WeibullEdge, "lognorm
                 "gamma": GammaEdge, "loglogistic": LogLogisticEdge, "auto": AutoEdge}
 
 
-def register_model(name, factory):
+def register_edge_model(name, factory):
     """Единый реестр моделей по имени: ``ProcessModel(transitions="имя")``.
 
     ``factory`` — класс модели ребра (:class:`EdgeModel`: тогда она ставится на все рёбра через
@@ -433,8 +524,6 @@ def register_model(name, factory):
         raise ValueError(f"Model already registered: {name}")
     _EDGE_MODELS[name] = factory
 
-
-register_edge_model = register_model
 
 
 def edge_model(spec, **kw):

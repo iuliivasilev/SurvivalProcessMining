@@ -55,7 +55,7 @@ def generate_ad_log(n_cases, seed, transitions=AD_TRANSITIONS, loss_mean_days=LO
     log = ModelGenerator(ad_model(transitions), seed=seed).generate(start, max_steps=10_000)
     log.events["timestamp"] = log.events.timestamp.dt.round("s")
     log.observation["end"] = log.observation.end.dt.round("s")
-    study_end = pd.Timestamp(study_start, tz="UTC") + pd.Timedelta(days=study_days)
+    study_end = pd.Timestamp(study_start, tz="UTC") + pd.Timedelta(study_days, unit='D')
     log = log.censor(RandomLoss(loss_mean_days) + StudyEnd(date=study_end), seed=seed)
     return log.prepare({"starts": [AD_START], "terminals": [AD_TERMINAL]})
 

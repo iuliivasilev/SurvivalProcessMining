@@ -12,7 +12,6 @@
 import numpy as np
 
 from ..adapters import to_pm4py_log
-from .common import MetricGroup, prepared
 
 PETRI = ('fitness_token', 'precision_token', 'generalization', 'simplicity')
 STOCHASTIC = ('entropic_relevance', 'uemsc')
@@ -40,57 +39,17 @@ def prefix_fitness(complete, censored, net, im, fm):
 
 
 def ebi_number(result):
-    """Ebi отдаёт точное выражение строкой (``"... Approximately 0.93"``) или список."""
-    if isinstance(result, list):
-        return float(result[0])
-    return float(str(result).split("Approximately")[-1])
-
-
-class NetMetrics(MetricGroup):
-    """Метрики сети Петри модели на тестовом журнале."""
-    level = 'net'
-    names = PETRI + STOCHASTIC
-
-    def compute(self, model, test, **context):
-        import pm4py
-        is_net = isinstance(model, tuple)
-        log = test if is_net else prepared(model, test)
-        if is_net and log.rules is None:
-            raise ValueError('For a ready-made net pass a log after prepare(rules)')
-        net, im, fm = model if is_net else model.to_pm4py(censoring=False)
-        frame = to_pm4py_log(log.events)
-        complete = set(log.observation.loc[log.observation.event == 1, 'case_id'])
-        is_complete = frame['case:concept:name'].isin(complete)
-        out = {}
-        for name in self.metrics:
-            if name == 'fitness_token':
-                out[name] = prefix_fitness(frame.loc[is_complete], frame.loc[~is_complete], net, im, fm)
-            elif name == 'precision_token':
-                out[name] = pm4py.precision_token_based_replay(frame, net, im, fm)
-            elif name == 'generalization':
-                out[name] = pm4py.generalization_tbr(frame, net, im, fm)
-            elif name == 'simplicity':
-                out[name] = pm4py.simplicity_petri_net(net, im, fm)
-        wanted = [n for n in STOCHASTIC if n in self.metrics]
-        if wanted and not is_net:
-            import ebi
-            event_log = pm4py.convert_to_event_log(frame)
-            if 'entropic_relevance' in wanted:
-                out['entropic_relevance'] = self._entropic_relevance(ebi, event_log, model)
-            if 'uemsc' in wanted:
-                out['uemsc'] = ebi_number(ebi.conformance_unit_earth_movers(event_log, model.to_sdfa(censoring=True)))
-        return out
-
-    @staticmethod
-    def _entropic_relevance(ebi, event_log, model):
-        """При «cannot compute ER» (большие знаменатели у Ebi) вероятности округляются грубее."""
-        for digits in (3, 2):
-            try:
-                return ebi_number(ebi.conformance_entropic_relevance(event_log, model.to_sdfa(True, digits)))
-            except Exception as error:
-                if "cannot compute ER" not in str(error):
-                    raise
-        return np.nan
+    """Число из ответа Ebi: строка ``"... Approximately 0.93"``, точная дробь ``"a/b"`` или список (версии Ebi
+    отличаются)."""
+    if isinstance(result, (list, tuple)):
+        result = result[0]
+    if isinstance(result, (int, float)):
+        return float(result)
+    text = str(result).split("Approximately")[-1].strip()
+    if "/" in text:
+        from fractions import Fraction
+        return float(Fraction(text))
+    return float(text)
 
 
 def inductive_net(train):

@@ -10,7 +10,7 @@ from abc import ABC, abstractmethod
 import numpy as np
 import pandas as pd
 
-DAY = pd.Timedelta(days=1)
+DAY = pd.Timedelta(1, unit='D')
 
 
 def _starts(log):

@@ -1,11 +1,5 @@
-"""Внешние базовые модели и метрики для готовых объектов (не ProcessModel).
-
-Каждая группа метрик принимает «свой» объект, поэтому с теми же метриками сравниваются чужие
-методы::
-
-    survival_metrics(curves, test, train)    # кривые S(t) любой модели: case_id, horizon, survival
-    net_metrics((net, im, fm), test)         # любая сеть Петри PM4Py (Inductive Miner, …)
-    log_metrics(synthetic, test)             # любой синтетический журнал после prepare
+"""Внешние базовые модели для сравнения с ProcessModel. Их кривые оцениваются теми же метриками
+через :func:`survpm.evaluate_survival`.
 
 Базовые кривые выживания по времени до терминала от старта трассы (сети процесса нет):
 
@@ -18,7 +12,7 @@ import pandas as pd
 
 from ..encoding import FeatureEncoder
 from .common import outcomes, prepared
-from .survival import kaplan_meier, survival_metrics  # noqa: F401  (часть API модуля)
+from .survival import kaplan_meier
 
 
 def _long(case_ids, times, S):
@@ -47,7 +41,7 @@ def start_features(log, features):
 
 def sksurv_curves(estimator, train, test, features, times, log_features=()):
     """Кривые любой модели scikit-survival (``fit(X, y)``, ``predict_survival_function``) по
-    признакам на старте трассы; признаки кодируются :class:`~survpm.FeatureEncoder` по train."""
+    признакам на старте трассы; признаки кодируются :class:`~survpm.encoding.FeatureEncoder` по train."""
     from sksurv.util import Surv
     times = np.asarray(times, float)
     train, test = prepared(None, train), prepared(None, test)
@@ -75,19 +69,3 @@ def rsf_curves(train, test, features, times, seed=0, log_features=(), **kw):
     params = dict(n_estimators=200, min_samples_leaf=10, random_state=seed, n_jobs=-1)
     params.update(kw)
     return sksurv_curves(RandomSurvivalForest(**params), train, test, features, times, log_features)
-
-
-def net_metrics(net, test, metrics=None, label='model'):
-    """Метрики сети Петри ``(net, im, fm)`` на журнале ``test`` после ``prepare`` (PM4Py-метрики)."""
-    from .net import PETRI, NetMetrics
-    return NetMetrics(list(PETRI) if metrics is None else metrics).table(net, test, label)
-
-
-def log_metrics(synthetic, test, metrics=None, label='model'):
-    """Метрики журналов: синтетический журнал против ``test`` (оба после ``prepare``)."""
-    from .logs import LogMetrics
-    return LogMetrics(metrics).table(None, test, label, synthetic=synthetic)
-
-
-__all__ = ['km_curves', 'cox_curves', 'rsf_curves', 'sksurv_curves', 'start_features',
-           'survival_metrics', 'net_metrics', 'log_metrics']

@@ -30,7 +30,15 @@ def process_bounds(log=None, starts=None, terminals=None):
     return starts, terminals
 
 
-@dataclass
+def concat_rows(frames):
+    """``pd.concat`` строк без пустых таблиц (pandas предупреждает о типах колонок у пустых)."""
+    full = [f for f in frames if len(f)]
+    if not full:
+        return frames[0].copy()
+    return pd.concat(full, ignore_index=True) if len(full) > 1 else full[0].reset_index(drop=True)
+
+
+@dataclass(repr=False)
 class EventLog:
     """Журнал с признаками: ``events``, ``cases`` и ``measurements`` (см. описание модуля).
 
@@ -62,6 +70,22 @@ class EventLog:
             censored = self.observation["event"] == 0
             self.observation.loc[censored, "end"] = self.observation.loc[censored, "case_id"].map(self.last_seen)
 
+    def __repr__(self):
+        # Короткая сводка вместо всех таблиц: таблицы смотрят через log.events, log.observation и т. д.
+        n = int(self.observation.case_id.nunique()) if self.observation is not None else self.events.case_id.nunique()
+        censored = int((self.observation.event == 0).sum()) if self.observation is not None else 0
+        parts = [f"cases={n}", f"events={len(self.events)}",
+                 f"censored={censored} ({censored / n:.0%})" if n else "censored=0"]
+        if len(self.measurements):
+            parts.append(f"measurements={len(self.measurements)}")
+        if len(self.cases.columns):
+            parts.append(f"static={list(self.cases.columns)}")
+        if self.rules:
+            parts.append(f"starts={list(self.rules.get('starts', []))}, terminals={list(self.rules.get('terminals', []))}")
+        else:
+            parts.append("not prepared")
+        return f"EventLog({', '.join(parts)})"
+
     @classmethod
     def from_frame(cls, data, mapping, **parse_options):
         """Parse a wide frame; mapping maps canonical names to source columns."""
@@ -83,15 +107,22 @@ class EventLog:
                                           observation_end=observation["end"],
                                           reason=observation["reason"],
                                           repeats=rules.get("repeats", "simultaneous"))
-        for _, row in outcomes.iterrows():
-            if (not row["event"] and row["case_id"] in observation.index
-                    and observation.loc[row["case_id"], "event"]):
-                raise ValueError(f"Case {row['case_id']!r}: completed observation requires a terminal event")
+        claimed = outcomes["case_id"].map(observation["event"]).fillna(0).astype(bool)
+        broken = outcomes.loc[(outcomes["event"] == 0) & claimed, "case_id"]
+        if len(broken):
+            raise ValueError(f"Case {broken.iloc[0]!r}: completed observation requires a terminal event")
         ids = outcomes["case_id"]
         obs = outcomes[["case_id", "end", "event", "reason"]]
         return EventLog(events, self.cases.loc[self.cases.index.isin(ids)].copy(),
                         self.measurements.loc[self.measurements.case_id.isin(ids)].copy(),
                         self.last_seen.loc[self.last_seen.index.isin(ids)].copy(), obs, rules)
+
+    def compare(self, reference, metrics='all', label='model'):
+        """Насколько этот журнал (кандидат: синтетика, другая выборка) похож на ``reference``:
+        метрики группы ``log`` (``metrics="all"`` — все применимые). Направление несимметричных
+        метрик — см. :class:`survpm.metrics.LogEvaluator`."""
+        from .metrics.evaluation import evaluate_log
+        return evaluate_log(self, reference, 'log' if metrics == 'all' else metrics, label=label)
 
     def check(self, rules=None):
         """Проверка журнала перед обучением: таблица ``issue, n, share, examples, hint``.
@@ -112,11 +143,48 @@ class EventLog:
                 rows.append(dict(issue=issue, n=int(count), share=len(ids) / n_cases,
                                  examples=", ".join(map(str, ids.head(3))), hint=hint))
 
+        for column, ids in self.cases.attrs.get("late_static", {}).items():
+            if column in self.cases:
+                add("late_static", self.cases.index.intersection(ids),
+                    f"static feature {column!r} first appeared after entry: import it as dynamic")
         add("missing_timestamp", ev.loc[ev.timestamp.isna(), "case_id"], "events without timestamp: drop or fill them")
         add("missing_activity", ev.loc[ev.activity.isna(), "case_id"], "events without activity")
         dup = ev.duplicated(["case_id", "activity", "timestamp"], keep="first")
         add("duplicate_event", ev.loc[dup, "case_id"], "same (case, activity, timestamp): merged into one visit with repeats=\"simultaneous\"",
             n=int(dup.sum()))
+        # --- утечка будущего: данные после конца наблюдения и признаки, похожие на ответ ---------------
+        end = self.observation.set_index("case_id")["end"]
+        late_ev = ev.loc[ev.timestamp > ev.case_id.map(end)]
+        add("event_after_end", late_ev.case_id, "events after observation.end: the log knows the future "
+            "(fix end or cut the log)", n=len(late_ev))
+        ms = self.measurements
+        if len(ms):
+            late_ms = ms.loc[ms.timestamp > ms.case_id.map(end)]
+            add("measurement_after_end", late_ms.case_id, "measurements after observation.end: features would "
+                "see the future", n=len(late_ms))
+        terminal_names = set()
+        if rules:
+            t_ = rules.get("terminals", rules.get("terminal"))
+            terminal_names = {t_} if isinstance(t_, str) else set(t_ or [])
+        import re
+        pattern = re.compile(r"(outcome|label|target|death|died|discharg|duration|length.?of.?stay|\blos\b|"
+                             r"churn|event|status|result)", re.I)
+        for column in self.cases.columns:
+            if pattern.search(str(column)) or str(column) in terminal_names:
+                add("static_looks_like_outcome", self.cases.index[self.cases[column].notna()],
+                    f"static column {column!r} looks like the outcome: check that it is known at the first event")
+        if len(ms) and terminal_names:
+            stop = ev.loc[ev.activity.isin(terminal_names)].groupby("case_id").timestamp.min()
+            first = ms.groupby(["feature", "case_id"]).timestamp.min().reset_index()
+            first = first.loc[first.case_id.isin(stop.index)]
+            if len(first):
+                at_end = first.timestamp >= first.case_id.map(stop)
+                share = at_end.groupby(first.feature).mean()
+                for feature, value in share.items():
+                    if value >= .9 and at_end[first.feature == feature].sum() >= 5:
+                        add("feature_first_seen_at_terminal", first.loc[(first.feature == feature) & at_end, "case_id"],
+                            f"feature {feature!r} appears only at or after the terminal in {value:.0%} of finished "
+                            "cases: it may encode the outcome")
         if rules:
             start = rules.get("starts", rules.get("start"))
             terminal = rules.get("terminals", rules.get("terminal"))
@@ -192,7 +260,8 @@ class EventLog:
 
         ``by_case``: доля ``ratio`` (по умолчанию .8) в train. Без ``seed`` — первые объекты
         по порядку журнала; с ``seed`` — случайно, с одинаковой долей цензурированных
-        объектов в train и test. ``temporal`` требует ``cutoff``: train — объекты, наблюдение
+        объектов в train и test (насколько позволяет размер); при 0 < ratio < 1 и хотя бы двух
+        объектах train и test не пустые. ``cutoff`` без часового пояса считается UTC. ``temporal`` требует ``cutoff``: train — объекты, наблюдение
         которых закончилось до cutoff, test — начавшиеся после; пересекающие cutoff
         исключаются, наблюдения не обрезаются.
         """
@@ -207,16 +276,26 @@ class EventLog:
                 groups = (ids[:boundary], ids[boundary:])
             else:
                 rng = np.random.default_rng(seed)
-                train = []
-                for _, group in self._strata(ids):
-                    group = rng.permutation(group)
-                    train.extend(group[:int(round(len(group) * ratio))])
-                chosen = set(train)
+                strata = [rng.permutation(group) for _, group in self._strata(ids)]
+                target = int(round(len(ids) * ratio))
+                if 0 < ratio < 1 and len(ids) >= 2:
+                    target = min(max(target, 1), len(ids) - 1)   # train и test не пустые
+                # Доли по стратам с округлением, затем поправка до target: итоговый размер точный.
+                sizes = [int(round(len(g) * ratio)) for g in strata]
+                order = sorted(range(len(strata)), key=lambda k: -len(strata[k]))
+                while sum(sizes) > target:
+                    k = next(k for k in order if sizes[k] > 0)
+                    sizes[k] -= 1
+                while sum(sizes) < target:
+                    k = next(k for k in order if sizes[k] < len(strata[k]))
+                    sizes[k] += 1
+                chosen = {c for g, n in zip(strata, sizes) for c in g[:n]}
                 groups = ([i for i in ids if i in chosen], [i for i in ids if i not in chosen])
         elif method == "temporal":
             if "cutoff" not in options:
                 raise ValueError("temporal split requires explicit cutoff")
             cutoff = pd.Timestamp(options["cutoff"])
+            cutoff = cutoff.tz_localize("UTC") if cutoff.tzinfo is None else cutoff.tz_convert("UTC")
             entry = self.events.groupby("case_id").timestamp.min()
             groups = (self.observation.loc[self.observation.end <= cutoff, "case_id"],
                       entry.index[entry > cutoff])
@@ -228,6 +307,8 @@ class EventLog:
         """``k`` пар ``(train, test)`` по целым объектам; доля цензурированных объектов в фолдах одинакова."""
         if k < 2:
             raise ValueError("k must be at least 2")
+        if k > len(self.case_ids):
+            raise ValueError(f"k={k} is larger than the number of cases ({len(self.case_ids)}): some folds would be empty")
         rng = np.random.default_rng(seed)
         fold_of = {}
         offset = 0
@@ -261,7 +342,7 @@ class EventLog:
 
     def add_measurements(self, table):
         """Добавить замеры (``case_id, timestamp, feature, value``), например посчитанные отдельно."""
-        measurements = pd.concat([self.measurements, table[MEASUREMENT_COLUMNS]], ignore_index=True)
+        measurements = concat_rows([self.measurements, table[MEASUREMENT_COLUMNS]])
         times = pd.concat([self.last_seen, measurements.groupby("case_id").timestamp.max()])
         last_seen = times.groupby(level=0).max()
         measurements = measurements.sort_values(["case_id", "timestamp"], kind="stable").reset_index(drop=True)
@@ -337,6 +418,56 @@ class EventLog:
         return EventLog(events, cases, pd.DataFrame(columns=MEASUREMENT_COLUMNS), None, observation,
                         None if self.rules is None else dict(self.rules))
 
+    def inactivity(self, days, terminal=None):
+        """Правило бездействия: объект без событий дольше ``days`` дней считается ушедшим.
+
+        Наблюдение объекта кончается в момент ``последнее событие + days`` перед первым таким
+        перерывом (внутри трассы или в её конце до ``end``); события и замеры после него
+        отбрасываются. ``terminal=None`` — это цензура (``event=0``, ``reason="inactive"``);
+        ``terminal="Churn"`` — исход: в этот момент добавляется событие ``terminal`` (``event=1``),
+        и он попадает в ``rules["terminals"]``. Так задаётся отток в CRM: «нет покупок 30 дней».
+        Применяйте до ``prepare`` (или передайте ``terminal`` в правила ``prepare``).
+        """
+        days = float(days)
+        if not np.isfinite(days) or days <= 0:
+            raise ValueError("days must be positive")
+        limit = pd.Timedelta(days, unit='D')
+        ev = self.events.sort_values(["timestamp"], kind="stable")
+        ev = ev.set_index("case_id").loc[[c for c in self.case_ids if c in set(ev.case_id)]].reset_index()
+        following = ev.groupby("case_id", sort=False).timestamp.shift(-1)
+        inner = ev.loc[(following - ev.timestamp) > limit].groupby("case_id", sort=False).timestamp.first() + limit
+        obs = self.observation.set_index("case_id")
+        last = ev.groupby("case_id", sort=False).timestamp.last()
+        tail = (obs.end.reindex(last.index) - last > limit) & (obs.event.reindex(last.index) == 0)
+        stop = pd.concat([inner, (last + limit)[tail & ~last.index.isin(inner.index)]])
+        if stop.empty:
+            return self.select(self.case_ids) if terminal is None else self._with_terminal_rule(terminal)
+        cutoff = obs.end.reindex(self.case_ids).copy()
+        cutoff.loc[stop.index] = stop
+        result = self.cut(cutoff)
+        observation = result.observation.set_index("case_id")
+        events = result.events
+        if terminal is None:
+            observation.loc[stop.index, ["event", "reason"]] = [0, "inactive"]
+        else:
+            observation.loc[stop.index, ["event", "reason"]] = [1, ""]
+            added = pd.DataFrame(dict(case_id=stop.index, activity=terminal, timestamp=stop.to_numpy()))
+            events = pd.concat([events, added], ignore_index=True).sort_values("timestamp", kind="stable")
+            events = events.set_index("case_id").loc[[c for c in result.case_ids]].reset_index()
+        out = EventLog(events, result.cases, result.measurements, None, observation.reset_index(), result.rules)
+        return out if terminal is None else out._with_terminal_rule(terminal)
+
+    def _with_terminal_rule(self, terminal):
+        if self.rules is None:
+            return self.select(self.case_ids)
+        rules = dict(self.rules)
+        terminals = list(rules.get("terminals", rules.get("terminal", [])) or [])
+        rules["terminals"] = terminals + ([terminal] if terminal not in terminals else [])
+        rules.pop("terminal", None)
+        out = self.select(self.case_ids)
+        out.rules = rules
+        return out
+
     def censor(self, rule, seed=None):
         """Цензура поверх готового журнала: ``rule`` — :class:`~survpm.censoring.Censoring`
         (например ``StudyEnd(days=90) + RandomLoss(mean_days=60)``). Причина — ``reason`` правила."""
@@ -346,7 +477,7 @@ class EventLog:
         """``[(состояния, дни от старта), ...]`` по объектам в порядке журнала."""
         result = []
         for _, group in self.events.sort_values("timestamp", kind="stable").groupby("case_id", sort=False):
-            days = ((group.timestamp - group.timestamp.iloc[0]) / pd.Timedelta(days=1)).tolist()
+            days = ((group.timestamp - group.timestamp.iloc[0]) / pd.Timedelta(1, unit='D')).tolist()
             result.append((group.activity.tolist(), days))
         order = {c: i for i, c in enumerate(self.case_ids)}
         ids = self.events.sort_values("timestamp", kind="stable").case_id.drop_duplicates().tolist()

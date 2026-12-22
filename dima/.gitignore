@@ -4,6 +4,15 @@ survpm_guide.ipynb
 # Резервные копии и старые версии (не коммитим)
 archive/
 
+#мой ресерч
+survpm/examples/
+survpm/docs/api/
+survpm/docs/history/
+survpm/docs/tools/
+survpm/docs/contracts.md
+survpm/docs/limitations.md
+survpm/docs/performance.md
+
 # В корневом .gitignore (строка 35) стоит docs/ — возвращаем отсюда только описание базовых классов
 !docs/
 docs/*

@@ -22,22 +22,29 @@ import pandas as pd
 from scipy import stats
 
 from ..adapters import to_pm4py_log
-from .common import MetricGroup, prepared
+from .common import prepared
 
 LDM = ('cfld', 'ngram_3', 'cycle_time_emd', 'absolute_event_emd')
 
 
 def simulate_like(model, test, seed=0, prefix='sim-'):
     """Синтетический журнал «как тест»: старт тех же объектов, генерация моделью, обрыв
-    цензурированных объектов в момент конца их наблюдения в тесте; правила — как у модели."""
+    цензурированных объектов в момент конца их наблюдения в тесте; правила — как у модели.
+    ``model`` — модель шага (генерация :class:`~survpm.ModelGenerator` с ``seed``) или готовый
+    генератор :class:`~survpm.LogGenerator` (его собственный ``seed``)."""
     from ..generation import ModelGenerator
+    if hasattr(model, 'generate') and hasattr(model, 'step'):
+        generator, model = model, getattr(model, 'model', None)
+    else:
+        generator = ModelGenerator(model, seed=seed)
     log = prepared(model, test)
-    generated = ModelGenerator(model, seed=seed).generate(log.starts(prefix))
+    generated = generator.generate(log.starts(prefix))
     obs = log.observation.set_index('case_id')
     ends = generated.now.copy()
     censored = obs.index[obs.event == 0]
     ends.loc[[f'{prefix}{c}' for c in censored]] = obs.loc[censored, 'end'].to_numpy()
-    return prepared(model, generated.cut(ends))
+    # Сравниваются только события и время: замеров в синтетике нет, признаки модели здесь не нужны.
+    return generated.cut(ends).prepare(log.rules)
 
 
 def language(events):
@@ -98,27 +105,3 @@ def _ldm():
         cycle_time_emd=lambda a, b: cycle_time_distribution_distance(a, ids, b, ids,
                                                                      bin_size=datetime.timedelta(hours=1)),
         absolute_event_emd=lambda a, b: absolute_event_distribution_distance(a, ids, b, ids))
-
-
-class LogMetrics(MetricGroup):
-    """Сравнение тестового журнала с синтетическим (по умолчанию — :func:`simulate_like`)."""
-    level = 'log'
-    names = ('emd',) + LDM + ('edge_ks', 'temporal_deviation_share')
-
-    def compute(self, model, test, synthetic=None, seed=0, **context):
-        log = prepared(model, test)
-        synthetic = simulate_like(model, test, seed) if synthetic is None else prepared(model, synthetic)
-        a, b = log.events.reset_index(drop=True), synthetic.events.reset_index(drop=True)
-        out = {}
-        if 'emd' in self.metrics:
-            out['emd'] = language_emd(language(a), language(b))
-        wanted = [n for n in LDM if n in self.metrics]
-        if wanted:
-            functions = _ldm()
-            for name in wanted:
-                out[name] = float(functions[name](a, b))
-        if 'edge_ks' in self.metrics:
-            out['edge_ks'] = edge_ks(log.intervals(), synthetic.intervals())
-        if 'temporal_deviation_share' in self.metrics:
-            out['temporal_deviation_share'] = deviation_share(a, b)
-        return out

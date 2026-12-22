@@ -24,6 +24,7 @@
 import numpy as np
 import pandas as pd
 
+from ._compat import as_timedelta
 from .log import COLUMNS, DAY
 from .eventlog import EventLog, MEASUREMENT_COLUMNS  # noqa: F401  (EventLog — часть API features)
 
@@ -49,38 +50,96 @@ def _sort_measurements(table):
     return table.sort_values(["case_id", "timestamp"], kind="stable").reset_index(drop=True)
 
 
-def classify_columns(raw, case_id="case_id", exclude=()):
+def _known_at_start(values, cases, times):
+    """Для каждой трассы: есть ли непустое значение уже в момент её первого события
+    (трассы без значения вовсе считаются известными: пропуск виден с начала)."""
+    first = times.groupby(cases).transform("min")
+    at_start = values.notna() & (times == first) & ~cases.duplicated()
+    known = at_start.groupby(cases).any()
+    any_value = values.notna().groupby(cases).any()
+    return known | ~any_value
+
+
+def classify_columns(raw, case_id="case_id", exclude=(), timestamp=None):
     """``(static, dynamic)``: колонка статическая, если в каждой трассе у неё не больше одного
-    значения; колонки с одним значением на весь журнал (константы) пропускаются."""
+    значения и (при заданном ``timestamp``) это значение известно уже в момент первого события
+    трассы. Значение, которое появляется позже (анализ при выписке), — динамическое: иначе
+    признак из будущего был бы виден модели на старте. Константы на весь журнал пропускаются."""
     static, dynamic = [], []
+    times = raw[timestamp] if timestamp is not None else None
     for column in raw.columns:
-        if column in exclude:
+        if column in exclude or column == timestamp:
             continue
         values = raw[column].replace("", np.nan)
         if values.nunique(dropna=True) <= 1:
             continue
         per_case = values.groupby(raw[case_id]).nunique(dropna=True)
-        (static if per_case.max() <= 1 else dynamic).append(column)
+        is_static = per_case.max() <= 1
+        if is_static and times is not None:
+            is_static = bool(_known_at_start(values, raw[case_id], times).all())
+        (static if is_static else dynamic).append(column)
     return static, dynamic
 
 
+def _parse_time(values, time_unit=None, origin="2000-01-01"):
+    """Время событий: даты как есть; числа — только с ``time_unit`` (``"D"``, ``"h"``, ``"min"``,
+    ``"s"``): момент = ``origin`` + число единиц. Без ``time_unit`` числа — ошибка, а не
+    наносекунды от 1970 года, как сделал бы ``pd.to_datetime``."""
+    values = pd.Series(values)
+    if pd.api.types.is_datetime64_any_dtype(values):
+        numeric, numbers = False, None
+    elif pd.api.types.is_numeric_dtype(values) and not pd.api.types.is_bool_dtype(values):
+        numeric, numbers = True, values.astype(float)
+    else:
+        present = values.replace("", np.nan).dropna()
+        is_text_or_number = present.map(lambda v: isinstance(v, (str, int, float, np.number))).all()
+        numbers = pd.to_numeric(values.replace("", np.nan), errors="coerce") if is_text_or_number else None
+        numeric = bool(is_text_or_number and len(present) and numbers.notna().sum() == len(present))
+    if time_unit is not None:
+        if not numeric:
+            raise ValueError("time_unit is set, but the timestamp column is not numeric")
+        start = pd.Timestamp(origin)
+        start = start.tz_localize("UTC") if start.tzinfo is None else start.tz_convert("UTC")
+        return start + pd.to_timedelta(numbers.astype(float), unit=time_unit)
+    if numeric:
+        raise ValueError("Timestamps are numbers: set time_unit (\"D\", \"h\", \"min\" or \"s\") "
+                         "and optionally origin, e.g. from_frame(..., time_unit=\"h\")")
+    return pd.to_datetime(values, utc=True)
+
+
 def from_frame(raw, case_id, activity, timestamp, static=None, dynamic=None, measurement_activities=(),
-               exclude=()):
+               exclude=(), time_unit=None, origin="2000-01-01"):
     """Широкая таблица событий (одна строка — событие, признаки — колонки) → :class:`EventLog`.
 
     ``static``, ``dynamic`` — списки колонок; ``None`` у обоих — разобрать автоматически
     (:func:`classify_columns`). Статическое значение — первое непустое в трассе.
     Динамическое — каждое непустое значение в строке события становится замером в момент
     события. ``measurement_activities`` — активности-замеры: их строки дают только замеры
-    и не попадают в ``events``. ``exclude`` — колонки, которые не нужны.
+    и не попадают в ``events``. ``exclude`` — колонки, которые не нужны. Числовое время —
+    ``time_unit`` (``"D"``, ``"h"``, ``"min"``, ``"s"``) от момента ``origin``.
+
+    Статическим автоматически считается только признак, известный уже в момент первого события
+    трассы; явный ``static`` с более поздними значениями даёт предупреждение (утечка из будущего).
     """
     raw = raw.rename(columns={case_id: "case_id", activity: "activity", timestamp: "timestamp"})
     raw["case_id"] = raw["case_id"].astype(str)
-    raw["timestamp"] = pd.to_datetime(raw["timestamp"], utc=True)
+    raw["timestamp"] = _parse_time(raw["timestamp"], time_unit, origin)
     raw = raw.sort_values(["case_id", "timestamp"], kind="stable").reset_index(drop=True)
+    late = {}
     if static is None and dynamic is None:
-        static, dynamic = classify_columns(raw.drop(columns=["activity", "timestamp"]), "case_id",
-                                           exclude=set(exclude) | {"case_id"})
+        static, dynamic = classify_columns(raw.drop(columns=["activity"]), "case_id",
+                                           exclude=set(exclude) | {"case_id"}, timestamp="timestamp")
+    elif static:
+        for c in static:
+            if c in raw.columns:
+                known = _known_at_start(raw[c].replace("", np.nan), raw["case_id"], raw["timestamp"])
+                if not known.all():
+                    late[c] = known.index[~known].tolist()
+        if late:
+            import warnings
+            warnings.warn(f"Static features {list(late)} appear after the first event of some cases: their values "
+                          "will be visible from the start (leak from the future). Pass them in dynamic instead.",
+                          UserWarning, stacklevel=2)
     static, dynamic = list(static or []), list(dynamic or [])
     missing = set(static + dynamic) - set(raw.columns)
     if missing:
@@ -91,43 +150,65 @@ def from_frame(raw, case_id, activity, timestamp, static=None, dynamic=None, mea
         values = raw[column].replace("", np.nan)
         cases[column] = coerce(values.groupby(raw["case_id"], sort=False).first().reindex(cases.index))
 
+    if late:
+        cases.attrs["late_static"] = late
+    # Порядок нужен только для замеров из строк одновременных событий.
+    event = ~raw["activity"].isin(list(measurement_activities))
+    ordered = bool(dynamic and raw.loc[event].duplicated(["case_id", "timestamp"]).any())
+    if ordered:
+        raw["_order"] = raw.groupby(["case_id", "timestamp"], sort=False).cumcount().where(event, -1)
+    order = ["_order"] if ordered else []
     parts = []
     for column in dynamic:
         values = raw[column].replace("", np.nan)
-        rows = raw.loc[values.notna(), ["case_id", "timestamp"]]
+        rows = raw.loc[values.notna(), ["case_id", "timestamp"] + order]
         parts.append(rows.assign(feature=column, value=coerce(values[values.notna()]).to_numpy()))
     measurements = (pd.concat(parts, ignore_index=True) if parts
                     else pd.DataFrame(columns=MEASUREMENT_COLUMNS))
-    events = raw.loc[~raw["activity"].isin(list(measurement_activities)), COLUMNS].reset_index(drop=True)
+    events = raw.loc[event, COLUMNS + order].reset_index(drop=True)
     last_seen = raw.groupby("case_id")["timestamp"].max()
-    return EventLog(events, cases, _sort_measurements(measurements[MEASUREMENT_COLUMNS]), last_seen)
+    return EventLog(events, cases, _sort_measurements(measurements[MEASUREMENT_COLUMNS + order]), last_seen)
 
 
 def read_log(path, case_id, activity, timestamp, static=None, dynamic=None, measurement_activities=(),
-             exclude=(), sep=","):
+             exclude=(), sep=",", time_unit=None, origin="2000-01-01"):
     """CSV → :class:`EventLog`; аргументы как у :func:`from_frame`.
 
     Читает всё как строки без подстановки пропусков , типы
     признаков определяет :func:`coerce`.
     """
     raw = pd.read_csv(path, sep=sep, encoding="utf-8-sig", dtype=str, keep_default_na=False)
-    return from_frame(raw, case_id, activity, timestamp, static, dynamic, measurement_activities, exclude)
+    return from_frame(raw, case_id, activity, timestamp, static, dynamic, measurement_activities, exclude,
+                      time_unit, origin)
 
 
 def _asof(points, measurements, feature):
     """Для точек ``case_id, time`` — последнее значение ``feature`` не позже ``time``, его время
     и число замеров к этому моменту; порядок строк ``points`` сохраняется."""
-    right = measurements.loc[measurements["feature"] == feature, ["case_id", "timestamp", "value"]]
+    ordered = "_order" in points and "_order" in measurements
+    cols = ["case_id", "timestamp", "value"] + (["_order"] if ordered else [])
+    right = measurements.loc[measurements["feature"] == feature, cols]
     right = right.assign(timestamp=pd.to_datetime(right["timestamp"], utc=True).astype("datetime64[ns, UTC]"))
-    right = right.assign(count=right.groupby("case_id").cumcount() + 1).sort_values("timestamp", kind="stable")
+    right = right.sort_values("timestamp", kind="stable")
     left = points.reset_index(names="_row").sort_values("time", kind="stable")
     left["time"] = pd.to_datetime(left["time"], utc=True).astype("datetime64[ns, UTC]")
-    merged = pd.merge_asof(left, right, left_on="time", right_on="timestamp", by="case_id",
-                           direction="backward", allow_exact_matches=True)
+    if ordered:
+        # Лексикографический ключ (время, порядок) без сдвига реальных дат.
+        dates = pd.concat([left.time, right.timestamp], ignore_index=True)
+        order = pd.concat([left.pop("_order").fillna(np.inf), right.pop("_order").fillna(-1)], ignore_index=True)
+        ranks = pd.DataFrame(dict(t=dates, k=order)).groupby(["t", "k"], sort=True).ngroup().to_numpy()
+        left["_key"], right["_key"] = ranks[:len(left)], ranks[len(left):]
+        left = left.sort_values("_key", kind="stable")
+        right = right.sort_values("_key", kind="stable")
+        right["count"] = right.groupby("case_id").cumcount() + 1
+        merged = pd.merge_asof(left, right, on="_key", by="case_id")
+    else:
+        right["count"] = right.groupby("case_id").cumcount() + 1
+        merged = pd.merge_asof(left, right, left_on="time", right_on="timestamp", by="case_id")
     return merged.set_index("_row").sort_index()
 
 
-def _window_counts(points, measurements, feature, window):
+def _window_counts(points, measurements, feature, window, counts):
     """Число замеров ``feature`` в окне ``(time − window, time]``."""
     right = measurements.loc[measurements["feature"] == feature]
     times = {c: pd.DatetimeIndex(g["timestamp"]).asi8 for c, g in right.groupby("case_id")}
@@ -135,7 +216,7 @@ def _window_counts(points, measurements, feature, window):
     for i, (case, time) in enumerate(zip(points["case_id"], points["time"])):
         t = times.get(case)
         if t is not None:
-            out[i] = (np.searchsorted(t, time.value, "right") - np.searchsorted(t, (time - window).value, "right"))
+            out[i] = counts[i] - np.searchsorted(t, (time - window).value, "right")
     return out
 
 
@@ -149,14 +230,14 @@ def values_at(points, log, features=None, window=None):
     """
     features = None if features is None else set(features)
     keep = lambda f: features is None or f in features
-    points = points[["case_id", "time"]]
+    points = points[["case_id", "time"] + (["_order"] if "_order" in points else [])]
     out = pd.DataFrame(index=points.index)
     static = [f for f in log.static if keep(f)]
     if static:
         cases = log.cases.reindex(points["case_id"])[static]
         cases.index = points.index
         out = out.join(cases)
-    window = pd.Timedelta(window) if window is not None else None
+    window = as_timedelta(window) if window is not None else None
     for f in log.dynamic:
         if not keep(f):
             continue
@@ -167,13 +248,14 @@ def values_at(points, log, features=None, window=None):
         out[f"{f}_age"] = ((merged["time"] - merged["timestamp"]) / DAY).to_numpy()
         out[f"{f}_n"] = merged["count"].fillna(0).astype(int).to_numpy()
         if window is not None:
-            out[f"{f}_n_{window_label(window)}"] = _window_counts(points, log.measurements, f, window)
+            out[f"{f}_n_{window_label(window)}"] = _window_counts(
+                points, log.measurements, f, window, out[f"{f}_n"].to_numpy())
     return out
 
 
 def window_label(window):
     """``Timedelta`` → короткая подпись для имени колонки: ``1D``, ``12h``, ``30min``."""
-    seconds = int(pd.Timedelta(window).total_seconds())
+    seconds = int(as_timedelta(window).total_seconds())
     for unit, size in (("D", 86400), ("h", 3600), ("min", 60)):
         if seconds % size == 0:
             return f"{seconds // size}{unit}"
@@ -213,4 +295,7 @@ def split(intervals, log, features=None, window=None):
                              observed=bool(row["observed"]) and last,
                              reason=row["reason"] if last else "", start=enter + pd.Timedelta(t0, unit="D")))
     pieces = pd.DataFrame(rows)
-    return pieces.join(values_at(pieces.rename(columns={"start": "time"}), log, features, window))
+    points = pieces.rename(columns={"start": "time"})
+    if "_order" in intervals:
+        points["_order"] = pieces.interval.map(intervals["_order"]).where(pieces.t0 == 0)
+    return pieces.join(values_at(points, log, features, window))

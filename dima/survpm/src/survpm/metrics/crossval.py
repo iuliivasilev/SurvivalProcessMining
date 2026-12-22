@@ -9,13 +9,17 @@
 Модели по умолчанию: ``naive`` (только завершённые ожидания) и ``censor_aware`` (с цензурой);
 свои — ``models={"имя": функция(train) → обученная модель}`` или необученный ``ProcessModel``.
 При метриках сети добавляется строка ``inductive`` — Inductive Miner по train (только PM4Py-метрики).
-Фолды — :meth:`EventLog.folds`: равны по доле цензурированных трасс.
+Фолды — :meth:`EventLog.folds`: равны по доле цензурированных трасс. Другое разбиение —
+``splitter=`` (:mod:`survpm.splitters`: по группам объектов, по времени); после ``run`` таблица
+разбиения ``fold, case_id, role`` — в ``cv.folds_``.
 """
+
+from copy import deepcopy
 
 import pandas as pd
 
-from .api import COLUMNS, evaluate, resolve
-from .net import PETRI, NetMetrics, inductive_net
+from .results import COLUMNS
+from .net import inductive_net
 
 
 def default_models(features=None):
@@ -26,52 +30,151 @@ def default_models(features=None):
 
 class CrossValidator:
     """``k`` фолдов по трассам; ``models`` — ``{имя: функция(train) | ProcessModel}``;
-    ``inductive`` — добавить Inductive Miner к метрикам сети; ``features`` — признаки моделей по умолчанию."""
+    ``inductive`` — добавить Inductive Miner к метрикам сети; ``features`` — признаки моделей по умолчанию;
+    ``splitter`` — :class:`~survpm.splitters.Splitter` вместо ``k``/``seed`` (по умолчанию
+    ``KFoldSplitter(k, seed)`` — те же фолды, что :meth:`EventLog.folds`)."""
 
-    def __init__(self, k=5, seed=2026, models=None, inductive=True, features=None):
+    def __init__(self, k=5, seed=2026, models=None, inductive=True, features=None, splitter=None):
+        from ..splitters import KFoldSplitter
         self.k, self.seed, self.inductive = k, seed, inductive
+        self.splitter = splitter if splitter is not None else KFoldSplitter(k, seed)
+        self.folds_ = None
         self.models = dict(models) if models is not None else default_models(features)
-        self.metrics, self.custom = [], {}
+        self.metrics = []
 
-    def add_metrics(self, *names, **custom):
-        """Метрики: ``"all"``, группа (``"survival"``, ``"net"``, ``"log"``), ``"nll"`` или имена;
-        свои — ``имя=функция(model, test)``. Возвращает ``self``."""
-        resolve(list(names), custom)            # проверка имён
-        self.metrics.extend(names)
-        self.custom.update(custom)
+    def add_metrics(self, *metrics):
+        """Метрики: ``"all"``, группы (``"survival"``, ``"likelihood"``, ``"petri"``, ``"log"`` …), имена,
+        объекты :class:`~survpm.Metric` или функции (как в :func:`survpm.evaluate`). Возвращает ``self``."""
+        from .evaluators import ModelEvaluator
+        ModelEvaluator(list(self.metrics) + list(metrics))   # проверка имён
+        self.metrics.extend(metrics)
         return self
 
     def remove_metrics(self, *names):
-        """Убрать метрики, добавленные раньше (по тем же именам)."""
-        self.metrics = [n for n in self.metrics if n not in names]
-        for name in names:
-            self.custom.pop(name, None)
+        """Убрать метрики, добавленные раньше (по тем же именам или объектам)."""
+        self.metrics = [m for m in self.metrics if m not in names and getattr(m, 'name', None) not in names]
         return self
 
     def fit(self, name, spec, train):
-        return spec(train) if callable(spec) and not hasattr(spec, 'fit') else spec.fit(train)
+        """Обученная модель для фолда: ``spec(train)`` или ``fit`` на глубокой копии ``spec``
+        (состояние модели не переходит из фолда в фолд)."""
+        if callable(spec) and not hasattr(spec, 'fit'):
+            return spec(train)
+        return deepcopy(spec).fit(train)
 
     def run(self, log, progress=print, **kw):
-        """Длинная таблица ``fold, level, model, metric, value``. ``kw`` передаются в :func:`evaluate`."""
-        if not self.metrics and not self.custom:
+        """Длинная таблица ``fold, level, model, metric, value``. ``kw`` передаются в :func:`evaluate`
+        (``horizons``, ``n_grid``, ``risk_horizon``, ``rmst_horizon``…; ``forecaster`` — только
+        функция ``model → forecaster``). ``seed`` — основа seed оценки (генерация журналов моделью,
+        симуляционные прогнозы): в фолде i — ``seed + 1000·i``; по умолчанию ``seed`` конструктора.
+        Разбиение на фолды задаёт только конструктор (``seed``/``splitter``), ``run(seed=)`` его не меняет.
+        Пользовательские метрики получают свежую копию (:meth:`Metric.clone`) в каждой модели и фолде.
+
+        В каждом фолде модель обучается на его train, метрики считаются на его test, а всё, что
+        зависит от данных оценки (распределение цензуры для IPCW, горизонты по умолчанию, прогноз), —
+        по train и test этого же фолда. Внешние ``train=``, готовые прогнозы и журналы (``survival=``,
+        ``risk=``, ``log=`` …) не принимаются: они смешали бы фолды. Параметры расчёта по фолдам —
+        :func:`~survpm.metrics.evaluation_config`."""
+        _check_run_kw(kw)
+        kw = dict(kw)
+        base_seed = int(kw.pop('seed', self.seed))     # seed оценки фолда i: base_seed + 1000·i
+        import warnings
+        from .evaluators import ModelEvaluator, PetriEvaluator
+        from .results import _check_comparable, _concat, _finish
+        from .core import MetricsSkippedWarning
+        if not self.metrics:
             raise ValueError("No metrics selected: add_metrics('all'), add_metrics('survival'), add_metrics('km_sup') …")
-        groups, _ = resolve(self.metrics, self.custom)
-        names = [n for level in groups for n in groups[level]] + list(self.custom)
-        net_names = [n for n in groups.get('net', []) if n in PETRI]
-        tables = []
-        for index, (train, test) in enumerate(log.folds(self.k, self.seed)):
-            seed = self.seed + 1000 * index
-            for name, spec in self.models.items():
-                model = self.fit(name, spec, train)
-                table = evaluate(model, test, names, seed=seed, label=name, custom=self.custom, **kw)
-                tables.append(table.assign(fold=index))
-            if self.inductive and net_names:
-                table = NetMetrics(net_names).table(inductive_net(train), test, 'inductive')
-                tables.append(table.assign(fold=index))
-            if progress:
-                progress(f'fold {index + 1}/{self.k} done')
-        result = pd.concat(tables, ignore_index=True)
-        return result[['fold'] + COLUMNS]
+        evaluator = ModelEvaluator(list(self.metrics))
+        petri = [s.metric for s in evaluator.selected() if s.metric.group == 'petri']
+        tables, labels, extra = [], [], []
+        pairs = self.splitter.split(log)
+        self.folds_ = self.splitter.table(log)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', MetricsSkippedWarning)
+            for index, (train, test) in enumerate(pairs):
+                seed = base_seed + 1000 * index
+                for name, spec in self.models.items():
+                    model = self.fit(name, spec, train)
+                    table = evaluate_fold(evaluator, model, test, train, seed, name, kw)
+                    tables.append(_with_fold(table, index))
+                    labels.append(name)
+                    extra.append(dict(fold=index, seed=seed, train_ids=_ids(train), test_ids=_ids(test)))
+                if self.inductive and petri and _has_pm4py():
+                    table = PetriEvaluator(petri).evaluate(inductive_net(train), test, label='inductive')
+                    tables.append(_with_fold(table, index))
+                    labels.append('inductive')
+                    extra.append(dict(fold=index))
+                if progress:
+                    progress(f'fold {index + 1}/{len(pairs)} done')
+        result = _concat(tables, labels, extra)
+        attrs = result.attrs
+        result = result[['fold'] + COLUMNS]
+        result.attrs = attrs
+        _check_comparable(result, by=('fold',))
+        return _finish(result)
+
+
+#: аргументы, которые нельзя передать в CrossValidator.run: они не зависят от фолда и смешали бы
+#: данные фолдов (train для IPCW, готовые прогнозы и журналы всей выборки)
+FOLD_OWN = ('train', 'survival', 'petri', 'stochastic', 'log', 'synthetic', 'risk', 'case_ids', 'truth')
+
+
+def _check_run_kw(kw):
+    bad = [k for k in FOLD_OWN if k in kw]
+    if bad:
+        raise ValueError(f'CrossValidator.run does not take {", ".join(bad)}=: in each fold the train part, the '
+                         'model and all its results come from that fold only (fixed external results would mix '
+                         'the folds). Use survpm.evaluate for one fixed split.')
+    forecaster = kw.get('forecaster')
+    if forecaster is not None and (hasattr(forecaster, 'survival') or not callable(forecaster)):
+        raise ValueError('forecaster= in CrossValidator.run must be a function model -> forecaster: a ready '
+                         'forecaster is bound to a model fitted outside the fold')
+
+
+def evaluate_fold(evaluator, model, test, train, seed, label, kw):
+    """Метрики одной модели в одном фолде. Train — всегда train этого фолда (IPCW, горизонты по
+    умолчанию, сеть Петри модели); прогноз — по модели этого фолда; кэши — заново на каждый вызов."""
+    from copy import copy
+    from .inputs import _grid
+    kw = dict(kw)
+    _check_run_kw(kw)
+    evaluator = copy(evaluator)
+    horizons = kw.pop('horizons', None)
+    if horizons is not None:
+        evaluator.horizons = _grid(horizons)          # та же проверка сетки, что в конструкторе
+    if 'n_grid' in kw:
+        evaluator.n_grid = int(kw.pop('n_grid'))
+    for key in ('risk_horizon', 'rmst_horizon', 'km_horizon'):
+        if key in kw:
+            value = kw.pop(key)
+            setattr(evaluator, key, None if value is None else float(value))
+    if evaluator.risk_horizon is not None and evaluator.rmst_horizon is not None:
+        raise ValueError('Give either risk_horizon (risk 1 - S(h)) or rmst_horizon (risk -RMST), not both')
+    factory = kw.pop('forecaster', None)
+    evaluator.forecaster = factory(model) if factory is not None else None
+    evaluator.train = None
+    return evaluator.evaluate(model, test, label=label, seed=seed, train=train, **kw)
+
+
+def _has_pm4py():
+    # Inductive Miner строится PM4Py; без него строка inductive не добавляется (метрики сети моделей
+    # и так пропущены с причиной «dependency»), а явный запрос метрики сети даёт ошибку у самой модели.
+    import importlib.util
+    return importlib.util.find_spec('pm4py') is not None
+
+
+def _with_fold(table, index):
+    attrs = table.attrs
+    out = table.assign(fold=index)
+    out.attrs = attrs
+    return out
+
+
+def _ids(log):
+    """Идентификаторы объектов фолда (для проверки разбиения в конфигурации): число и хэш списка."""
+    import hashlib
+    ids = sorted(map(str, log.observation.case_id))
+    return dict(n=len(ids), sha1=hashlib.sha1('\x1f'.join(ids).encode()).hexdigest()[:16])
 
 
 def summarize(table):

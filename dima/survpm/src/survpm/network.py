@@ -42,6 +42,12 @@ class Network:
     def outgoing(self, state):
         return self.edges.loc[self.edges.src == state, 'dst'].tolist()
 
+    def compare(self, reference, metrics='structure', state_mapping=None, label='model'):
+        """Рёбра этой сети против эталона ``reference`` (Network или модель с ``network``): precision,
+        recall, f1, n_missing, n_extra. ``state_mapping`` переводит имена этой сети в имена эталона."""
+        from .metrics.evaluators import StructureEvaluator
+        return StructureEvaluator(metrics, label).evaluate(self, reference, state_mapping=state_mapping)
+
     def validate(self):
         reachable, frontier = set(), list(self.starts)
         while frontier:
