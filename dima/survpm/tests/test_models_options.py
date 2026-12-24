@@ -202,3 +202,18 @@ def test_edges_table_and_plot_with_selector():
     source = model.plot(selector=rule).source
     assert source.count('label=removed') == 2 and 'unreachable' in source
     assert 'removed' not in model.plot().source
+
+
+@pytest.mark.parametrize("elapsed", [0., 3.])
+@pytest.mark.parametrize("edge, params", [("exponential", (5., 0.02)), ("weibull", (5., 0.02))])
+def test_choice_step_mean_time_matches_the_full_grid(edge, params, elapsed):
+    """Ускоренное среднее время шага совпадает с базовым интегралом по всей сетке."""
+    from survpm.models.choice import ChoiceEdgeStep
+    from survpm.models.edges import edge_model
+    from survpm.steps import StepDistribution
+
+    rng = np.random.default_rng(0)
+    models = [edge_model(edge).fit(rng.exponential(1 / rate, 300), np.ones(300), np.empty((300, 0))) for rate in params]
+    step = ChoiceEdgeStep(["B", "C"], [0.4, 0.6], models, np.empty((1, 0)), elapsed)
+    for j in range(2):
+        assert step.mean_time(j) == pytest.approx(StepDistribution.mean_time(step, j), rel=1e-9)

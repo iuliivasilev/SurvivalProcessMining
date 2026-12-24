@@ -20,6 +20,7 @@ from copy import deepcopy
 import numpy as np
 import pandas as pd
 
+from .._compat import trapezoid
 from ..encoding import FeatureEncoder
 from ..steps import StepDistribution, EmptyStep
 from .edges import edge_model
@@ -53,6 +54,17 @@ class ChoiceEdgeStep(StepDistribution):
             S = m.survival_at(self.elapsed + t, np.repeat(self.z, len(t), axis=0) if self.z.shape[1] else None)
             rows.append(1 - S / alive if alive > 0 else np.ones_like(t))
         return np.clip(np.array(rows), 0, 1)
+
+    def mean_time(self, j, upper=None):
+        """Как в базовом классе и на той же сетке, но без лишней работы: считается закон только выхода ``j``
+        и только до момента, когда P(T > t) обращается в ноль (дальше интеграл не растёт)."""
+        one = ChoiceEdgeStep.__new__(ChoiceEdgeStep)
+        one.models, one.z, one.elapsed = [self.models[j]], self.z, self.elapsed
+        grid = np.linspace(0, upper or 1e4, 200_001)
+        n = 2_000
+        while n < len(grid) and 1 - one.time_cdf(grid[n - 1:n])[0, 0] > 1e-15:
+            n *= 4
+        return float(trapezoid(1 - one.time_cdf(grid[:n])[0], grid[:n]))
 
 
 class ChoiceThenTimeTransitions(TransitionModel):
